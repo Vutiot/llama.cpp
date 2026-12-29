@@ -1574,6 +1574,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // LOCAL TEST ONLY: Qwen3-0.6B shapes, full and partial row tiles
+    for (int kv : {256, 512, 1024, 1100, 2048}) {
+        for (int nb : {9, 16, 40, 128, 250}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+    }
+
     // A partial prefill batch with long KV fails the scalar attention check on Adreno 830.
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 9216, 55, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
 
@@ -2194,6 +2201,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 #endif
 
 void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // LOCAL TEST ONLY: Qwen3-0.6B prompt and answer shapes
+    for (int64_t kv : {512, 1024, 2048}) {
+        for (int64_t nb : {1, 16, 512}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+    }
 
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));

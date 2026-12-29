@@ -1,12 +1,29 @@
 #version 450
 
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_scalar_block_layout : require
 
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-shared FLOAT_TYPE sccache[2][BLOCK_SIZE/16][16];
+// LOCAL TEST ONLY: no shared memory for the scales, 8-byte loads, activations loaded once for all rows.
+// 1 = 16 threads for a block, 2 = 8 threads for a block; + 4 = keep the activations as 16-bit floats
+layout (constant_id = 4) const uint Q6K_MODE = 0;
+const uint Q6K_W = (Q6K_MODE & 3) == 2 ? 2 : 1; // 4-value groups for each quarter of 32 values
+
+struct block_q6_K_v {
+    u16vec4 ql[QUANT_K_Q6_K/2/8];
+    u16vec4 qh[QUANT_K_Q6_K/4/8];
+    i8vec4 scales[QUANT_K_Q6_K/16/4];
+    float16_t d;
+};
+layout (scalar, binding = 0) readonly buffer A_V {block_q6_K_v data_a_v[];};
+
+shared FLOAT_TYPE sccache[Q6K_MODE == 0 ? 2 : 1][Q6K_MODE == 0 ? BLOCK_SIZE/16 : 1][16];
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 uint csel = 0;
@@ -76,11 +93,103 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
     }
 }
 
+// The 128 values of half v_im are four quarters of 32. Quarters 0 and 1 are the low nibbles of ql bytes 0-31 and 32-63,
+// 2 and 3 the high nibbles. A thread computes 4*Q6K_W values from the same place in each quarter.
+void calc_superblock_v(const uint a_offset, const uint b_offset, const uint v_im, const uint l0, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
+    const bool half_b = (Q6K_MODE & 4) != 0;
+    vec4    by[half_b ? 1 : NUM_COLS * 4 * Q6K_W];
+    f16vec4 bh[half_b ? NUM_COLS * 4 * Q6K_W : 1];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint o = (j*p.batch_stride_b + b_offset + i * QUANT_K + 128*v_im + l0) / 4;
+        [[unroll]] for (uint g = 0; g < 4; ++g) {
+            [[unroll]] for (uint k = 0; k < Q6K_W; ++k) {
+                const vec4 v = load_b_vec4(o + 8*g + k);
+                if (half_b) {
+                    bh[(j*4 + g)*Q6K_W + k] = f16vec4(v);
+                } else {
+                    by[(j*4 + g)*Q6K_W + k] = v;
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = a_offset + (first_row + n*row_stride)*num_blocks_per_row + i;
+
+        // with 4 values, only half of each 8-byte load is used
+        const u16vec4 l_a = data_a_v[ib].ql[8*v_im + l0/8];
+        const u16vec4 l_b = data_a_v[ib].ql[8*v_im + 4 + l0/8];
+        const u16vec4 h_a = data_a_v[ib].qh[4*v_im + l0/8];
+        uint ql0[2], ql1[2], qh[2];
+        if (Q6K_W == 2) {
+            ql0[0] = pack32(l_a.xy); ql0[1] = pack32(l_a.zw);
+            ql1[0] = pack32(l_b.xy); ql1[1] = pack32(l_b.zw);
+            qh[0]  = pack32(h_a.xy); qh[1]  = pack32(h_a.zw);
+        } else {
+            const bool hi = (l0 & 4) != 0;
+            ql0[0] = pack32(hi ? l_a.zw : l_a.xy);
+            ql1[0] = pack32(hi ? l_b.zw : l_b.xy);
+            qh[0]  = pack32(hi ? h_a.zw : h_a.xy);
+        }
+
+        const i8vec4 s0 = data_a_v[ib].scales[2*v_im];
+        const i8vec4 s1 = data_a_v[ib].scales[2*v_im + 1];
+        const vec4 sc = l0 < 16 ? vec4(s0.xz, s1.xz) : vec4(s0.yw, s1.yw);
+        const float d = float(data_a_v[ib].d);
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            vec4 sum = vec4(0);
+            [[unroll]] for (uint k = 0; k < Q6K_W; ++k) {
+                const vec4 q0 = vec4(unpack8(int32_t( (ql0[k]       & 0x0F0F0F0Fu) | ((qh[k] & 0x03030303u) << 4)))) - 32;
+                const vec4 q1 = vec4(unpack8(int32_t( (ql1[k]       & 0x0F0F0F0Fu) | ((qh[k] & 0x0C0C0C0Cu) << 2)))) - 32;
+                const vec4 q2 = vec4(unpack8(int32_t(((ql0[k] >> 4) & 0x0F0F0F0Fu) |  (qh[k] & 0x30303030u)      ))) - 32;
+                const vec4 q3 = vec4(unpack8(int32_t(((ql1[k] >> 4) & 0x0F0F0F0Fu) | ((qh[k] & 0xC0C0C0C0u) >> 2)))) - 32;
+                const uint o = j*4*Q6K_W + k;
+                if (half_b) {
+                    sum += vec4(dot(vec4(bh[o]), q0), dot(vec4(bh[o + Q6K_W]), q1), dot(vec4(bh[o + 2*Q6K_W]), q2), dot(vec4(bh[o + 3*Q6K_W]), q3));
+                } else {
+                    sum += vec4(dot(by[o], q0), dot(by[o + Q6K_W], q1), dot(by[o + 2*Q6K_W], q2), dot(by[o + 3*Q6K_W], q3));
+                }
+            }
+            temp[j][n] += FLOAT_TYPE(d * dot(sum, sc));
+        }
+    }
+}
+
 void compute_outputs(const uint first_row, const uint num_rows) {
     uint a_offset, b_offset, d_offset;
     get_offsets(a_offset, b_offset, d_offset);
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+    if (Q6K_MODE != 0) {
+        const uint threads = 16 / Q6K_W;
+        const uint it_size = gl_WorkGroupSize.x / threads;
+        const uint tid = gl_LocalInvocationID.x;
+        const uint ix = tid / threads;
+        const uint v_im = (tid % threads) / (threads / 2);
+        const uint l0 = 4 * Q6K_W * (tid % (threads / 2));
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+                temp[j][i] = FLOAT_TYPE(0);
+            }
+        }
+
+        const uint row_groups = mmv_row_groups(num_blocks_per_row, it_size, num_rows);
+        if (row_groups > 1) {
+            const uint rs = ix / num_blocks_per_row;
+            calc_superblock_v(a_offset, b_offset, v_im, l0, ix % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups, row_groups);
+            reduce_result_row_groups(temp, row_groups, rs, d_offset, first_row, tid);
+            return;
+        }
+
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
+            calc_superblock_v(a_offset, b_offset, v_im, l0, i, num_blocks_per_row, first_row, num_rows, 1);
+
+        reduce_result(temp, d_offset, first_row, num_rows, tid);
+        return;
+    }
 
     // 16 threads are used to process each block
     const uint it_size = gl_WorkGroupSize.x/16;
