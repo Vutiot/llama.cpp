@@ -2728,22 +2728,31 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
         }
 
-        // LOCAL TEST ONLY: GGML_VK_WT_L=bs,bm,bn,wm,wn,wmiter,tm,tn,warp replaces the large tile
-        if (const char * v = getenv("GGML_VK_WT_L")) {
+        // LOCAL TEST ONLY: GGML_VK_WT_L|M|S=bs,bm,bn,wm,wn,wmiter,tm,tn,warp replaces the large, medium or small tile.
+        // The mul_mat_id tiles are not replaced but share the denominators, so do not run mul_mat_id with these.
+        const auto env_tile = [&](const char * name, std::initializer_list<std::vector<uint32_t> *> tiles,
+                                  std::array<uint32_t, 3> & denoms, std::array<uint32_t, 3> & mmq_denoms) {
+            const char * v = getenv(name);
+            if (!v) {
+                return;
+            }
             uint32_t x[9];
             const bool parsed = sscanf(v, "%u,%u,%u,%u,%u,%u,%u,%u,%u", &x[0], &x[1], &x[2], &x[3], &x[4], &x[5], &x[6], &x[7], &x[8]) == 9;
             const uint32_t per = parsed ? x[8]*x[6]*x[7]*x[5] : 0;
             const uint32_t wni = per ? (x[3]*x[4])/per : 0;
             if (!parsed || !wni || x[8] != device->subgroup_size || x[1]%x[3] || x[2]%x[4] || x[0] != x[8]*(x[1]/x[3])*(x[2]/x[4]) ||
                 x[3]*x[4] != wni*per || x[3]%(x[5]*x[6]) || x[4]%(wni*x[7])) {
-                GGML_ABORT("GGML_VK_WT_L: bad tile %s (subgroup size %u)", v, device->subgroup_size);
+                GGML_ABORT("%s: bad tile %s (subgroup size %u)", name, v, device->subgroup_size);
             }
-            for (auto * wt : { &l_warptile, &l_warptile_mmq, &l_warptile_mmq_int, &l_warptile_mmq_int_k }) {
+            for (auto * wt : tiles) {
                 *wt = { x[0], x[1], x[2], (*wt)[3], x[3], x[4], x[5], x[6], x[7], (*wt)[9], x[8] };
             }
-            l_wg_denoms = l_mmq_wg_denoms = { x[1], x[2], 1 };
-            fprintf(stderr, "GGML_VK_WT_L = %s\n", v);
-        }
+            denoms = mmq_denoms = { x[1], x[2], 1 };
+            fprintf(stderr, "%s = %s\n", name, v);
+        };
+        env_tile("GGML_VK_WT_L", { &l_warptile, &l_warptile_mmq, &l_warptile_mmq_int, &l_warptile_mmq_int_k }, l_wg_denoms, l_mmq_wg_denoms);
+        env_tile("GGML_VK_WT_M", { &m_warptile, &m_warptile_mmq, &m_warptile_mmq_int, &m_warptile_mmq_int_k }, m_wg_denoms, m_mmq_wg_denoms);
+        env_tile("GGML_VK_WT_S", { &s_warptile, &s_warptile_mmq, &s_warptile_mmq_int, &s_warptile_mmq_int_k }, s_wg_denoms, s_mmq_wg_denoms);
 
         if (cm1_int_xe2) {
             const auto xe2_tile = [&](uint32_t bm, uint32_t bn, uint32_t wm, uint32_t wn) {
@@ -4056,9 +4065,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
             uint32_t last = (uint32_t)configs.size() - 1;
             while (last > 0 && configs[last].narrow_n_max != 0) --last;
-            if (last == 0 || m <= 32 || n <= 32) return 0;
+            // LOCAL TEST ONLY: GGML_VK_TILE_N=a,b uses the small tile up to n=a and the medium tile up to n=b
+            static const std::array<uint32_t, 2> cross = [] {
+                std::array<uint32_t, 2> c = { 32, 64 };
+                if (const char * v = getenv("GGML_VK_TILE_N")) {
+                    if (sscanf(v, "%u,%u", &c[0], &c[1]) != 2 || c[0] > c[1]) {
+                        GGML_ABORT("GGML_VK_TILE_N: bad value %s", v);
+                    }
+                    fprintf(stderr, "GGML_VK_TILE_N = %s\n", v);
+                }
+                return c;
+            }();
+            if (last == 0 || m <= 32 || n <= cross[0]) return 0;
             if (last == 1) return 1;
-            if (m <= 64 || n <= 64) return 1;
+            if (m <= 64 || n <= cross[1]) return 1;
             return last;
         };
         device->matmul_id_tile_selector = device->matmul_tile_selector;
