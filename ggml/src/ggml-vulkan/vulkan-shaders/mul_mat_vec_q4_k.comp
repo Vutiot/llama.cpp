@@ -9,10 +9,63 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-// LOCAL TEST ONLY: 1 = sum the activations once for the min term, 2 = the same with 16-bit float dot products
+// LOCAL TEST ONLY: 1 = sum the activations once for the min term, 2 = the same with 16-bit float dot products,
+// 3 = 8 threads for a block instead of 16, each loads 16 bytes of weights (32 values) and the 16 bytes with all scales
 layout (constant_id = 4) const uint Q4K_MODE = 0;
 
+layout (binding = 0) readonly buffer A_PACKED128 {block_q4_K_packed128 data_a_packed128[];};
+
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+// iv: which 16 bytes of weights. The low nibbles belong to values 64*(iv/2) + 16*(iv%2), the high nibbles to the values 32 further.
+void calc_superblock_v4(const uint a_offset, const uint b_offset, const uint iv, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
+    const uint y_idx = i * QUANT_K + (iv / 2) * 64 + (iv % 2) * 16;
+
+    vec4 bl[NUM_COLS * 4];
+    vec4 bh[NUM_COLS * 4];
+    vec2 bsum[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint o = (j*p.batch_stride_b + b_offset + y_idx) / 4;
+        bsum[j] = vec2(0);
+        [[unroll]] for (uint k = 0; k < 4; ++k) {
+            bl[j*4 + k] = load_b_vec4(o + k);
+            bh[j*4 + k] = load_b_vec4(o + 8 + k);
+            bsum[j] += vec2(dot(bl[j*4 + k], vec4(1)), dot(bh[j*4 + k], vec4(1)));
+        }
+    }
+
+    const uint shift = (iv / 2 % 2) * 16;
+
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib0 = a_offset + (first_row + n*row_stride)*num_blocks_per_row + i;
+        const uvec4 head = data_a_packed128[ib0].q4k[0];
+        const uvec4 w    = data_a_packed128[ib0].q4k[1 + iv];
+
+        const vec2 dm = unpackHalf2x16(head.x);
+        const uint y = head.y >> shift;
+        const uint z = head.z >> shift;
+        uvec2 sc, mn;
+        if (iv < 4) {
+            sc = uvec2(y, y >> 8) & 0x3Fu;
+            mn = uvec2(z, z >> 8) & 0x3Fu;
+        } else {
+            const uint l = head.w >> shift;
+            sc = (uvec2(l,      l >> 8 ) & 0x0Fu) | ((uvec2(y, y >> 8) & 0xC0u) >> 2);
+            mn = (uvec2(l >> 4, l >> 12) & 0x0Fu) | ((uvec2(z, z >> 8) & 0xC0u) >> 2);
+        }
+
+        const uvec4 lo = w & 0x0F0F0F0Fu;
+        const uvec4 hi = (w >> 4) & 0x0F0F0F0Fu;
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            vec2 s = vec2(0);
+            [[unroll]] for (uint k = 0; k < 4; ++k) {
+                s += vec2(dot(bl[j*4 + k], vec4(unpack8(lo[k]))), dot(bh[j*4 + k], vec4(unpack8(hi[k]))));
+            }
+            temp[j][n] += FLOAT_TYPE(dm.x * dot(s, vec2(sc)) - dm.y * dot(bsum[j], vec2(mn)));
+        }
+    }
+}
 
 void calc_superblock_sum(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
     const uint y1_idx = i * QUANT_K + y_offset;
@@ -150,6 +203,33 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     get_offsets(a_offset, b_offset, d_offset);
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+    if (Q4K_MODE == 3) {
+        const uint it_size = gl_WorkGroupSize.x / 8;
+        const uint tid = gl_LocalInvocationID.x;
+        const uint iv = tid % 8;
+        const uint ix = tid / 8;
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+                temp[j][i] = FLOAT_TYPE(0);
+            }
+        }
+
+        const uint row_groups = mmv_row_groups(num_blocks_per_row, it_size, num_rows);
+        if (row_groups > 1) {
+            const uint rs = ix / num_blocks_per_row;
+            calc_superblock_v4(a_offset, b_offset, iv, ix % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups, row_groups);
+            reduce_result_row_groups(temp, row_groups, rs, d_offset, first_row, tid);
+            return;
+        }
+
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
+            calc_superblock_v4(a_offset, b_offset, iv, i, num_blocks_per_row, first_row, num_rows, 1);
+
+        reduce_result(temp, d_offset, first_row, num_rows, tid);
+        return;
+    }
 
     // 16 threads are used to process each block
     const uint it_size = gl_WorkGroupSize.x/16;

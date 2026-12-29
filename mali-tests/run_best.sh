@@ -49,7 +49,7 @@ V() { case $1 in
 L="-ngl 99 -r 3"; Q3=$D/Qwen3-0.6B
 W() { # settings for one model: prompt for all, answer by type
   [ $1 = off ] && { echo $OFF; return; }
-  echo $(V ${TILE:-A16x16n}); case $2 in Q8_0|q8_0) echo GGML_VK_MV_FLAGS=2 GGML_VK_RM_STD=4 GGML_VK_MV_COLS=1;; Q4_0|q4_0) echo GGML_VK_RM_STD=2 GGML_VK_MV_COLS=1;; esac; }
+  echo $(V ${TILE:-A16x16n}); case $2 in Q8_0|q8_0) echo GGML_VK_MV_FLAGS=2 GGML_VK_RM_STD=4 GGML_VK_MV_COLS=1;; Q4_0|q4_0) echo GGML_VK_MV_FLAGS=2 GGML_VK_RM_STD=2 GGML_VK_MV_COLS=1;; esac; }
 case $1 in
 list) for q in q8_0 q4_K q6_K q4_0; do s_ b_list_$q $(W best $q) env -u PIXEL_SHAPES $T test $G "type_a=$q,"; done; grep -c FAIL out/b_list_*.log; true;;
 pp) for r in 1 2; do for f in Q4_K_M Q8_0 Q4_0; do for v in off best; do

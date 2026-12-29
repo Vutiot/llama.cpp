@@ -4240,7 +4240,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     rm_stdq_int = ggml_vk_test_env("GGML_VK_RM_STD_INT", rm_stdq_int);
     GGML_ASSERT(rm_stdq_test >= 1 && rm_stdq_test <= 8 && rm_kq_test >= 1 && rm_kq_test <= 8 && rm_stdq_int >= 1 && rm_stdq_int <= 8);
     GGML_ASSERT(mv_groups_t == 1 || mv_groups_t == 2 || mv_groups_t == 4);
-    GGML_ASSERT(mv_flags_t <= 3 && q4k_mode_t <= 2);
+    GGML_ASSERT(mv_flags_t <= 3 && q4k_mode_t <= 3);
     uint32_t rm_iq = 2 * rm_kq;
 
     const bool use_subgroups = device->subgroup_arithmetic;
