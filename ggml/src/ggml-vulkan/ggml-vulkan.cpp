@@ -1232,8 +1232,21 @@ static vk::Event ggml_vk_create_event(ggml_backend_vk_context * ctx) {
 void ggml_vk_command_pool_cleanup(vk_device& device, vk_command_pool& p) {
     VK_LOG_DEBUG("ggml_vk_command_pool_cleanup()");
 
+    // GGML_VK_POOL: 0 = upstream, 1 = no reset when unused, 3 = 1 + release after a large graph, 4 = 1 + recreate the pool after a large graph
+    static const int mode = getenv("GGML_VK_POOL") ? atoi(getenv("GGML_VK_POOL")) : 0;
+    const size_t used = p.buffers_in_use();
+    if (mode >= 1 && used == 0) {
+        return;
+    }
+    if (mode == 4 && used >= 32) {
+        vk_queue * q = p.q;
+        p.destroy(device->device);
+        p.init(device, q);
+        return;
+    }
+
     // Requires command buffers to be done
-    device->device.resetCommandPool(p.pool);
+    device->device.resetCommandPool(p.pool, mode == 3 && used >= 32 ? vk::CommandPoolResetFlagBits::eReleaseResources : vk::CommandPoolResetFlags());
     // Don't clear the command buffers and mark them as not in use.
     // This allows us to reuse them
     for (auto& cmd_buffer : p.cmd_buffers) {
