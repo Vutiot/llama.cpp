@@ -32,6 +32,9 @@ layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16
 #if defined(A_TYPE_PACKED32)
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
+#if defined(MMQ_VEC) && defined(DATA_A_Q4_K)
+layout (binding = 0) readonly buffer A_PACKED128 {block_q4_K_packed128 data_a_packed128[];};
+#endif
 layout (binding = 1) readonly buffer B {block_q8_1_x4_packed128 data_b[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 
@@ -103,7 +106,9 @@ layout (constant_id = 14) const bool B_DIRECT = false; // LOCAL TEST ONLY: read 
 
 #define BK 32
 
+#ifndef MMQ_VEC
 #include "mul_mmq_shmem_types.glsl"
+#endif
 
 #ifdef MUL_MAT_ID
 #define BK_STEP 1
@@ -113,6 +118,7 @@ layout (constant_id = 14) const bool B_DIRECT = false; // LOCAL TEST ONLY: read 
 #endif
 #endif
 
+#ifndef MMQ_VEC
 // Shared memory cache
 shared block_a_cache buf_a[BM * BK_STEP];
 #ifdef MUL_MAT_ID
@@ -131,13 +137,22 @@ int32_t cache_b_qsum[2];
 #endif
 
 #define LOAD_VEC_A (4 * QUANT_R_MMQ)
+#elif defined(DATA_A_Q8_0)
+#define LOAD_VEC_A 16
+#else
+#define LOAD_VEC_A 32
+#endif
 #define LOAD_VEC_B 16
 
 #include "mul_weight_scale.glsl"
 
 
 #include "mul_mm_id_funcs.glsl"
+#ifdef MMQ_VEC
+#include "mul_mmq_vec_funcs.glsl"
+#else
 #include "mul_mmq_funcs.glsl"
+#endif
 
 void main() {
 #ifdef MUL_MAT_ID
