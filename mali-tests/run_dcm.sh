@@ -1,9 +1,11 @@
 #!/system/bin/sh
-# usage: sh run_dcm.sh test|ops|stats|list|pp, or all, detached: setsid nohup sh run_dcm.sh all > chain_dcm.txt 2>&1 < /dev/null &
-# int8 cooperative matrix without shared memory (mul_mmq_cm1_direct.comp), one tile for every prompt length, Q8_0, Q4_0 and Q4_K.
-# GGML_VK_CM1_DIRECT=bm,bn is the tile, GGML_VK_CM1_BLOAD=1 loads whole activation matrices when the tile is full.
-# A name is rows x columns; a trailing b sets CM1_BLOAD. "off" = no cooperative matrix, "D2" = our best tile without it.
-# list (complete MUL_MAT list) and pp take their variants from $PPV: PPV="off D2 16x16b" sh run_dcm.sh pp
+# usage: sh run_dcm.sh test|ops|short|stats|list|pp, or all, detached: setsid nohup sh run_dcm.sh all > chain_dcm.txt 2>&1 < /dev/null &
+# int8 cooperative matrix without shared memory (mul_mmq_cm1_direct.comp), Q8_0, Q4_0, Q4_K and Q6_K.
+# GGML_VK_CM1_DIRECT=bm,bn is the tile. GGML_VK_CM1_NFIRST=1 changes the order of the workgroups. GGML_VK_CM1_MIX=1 uses it as the
+# small tile only, up to GGML_VK_TILE_N columns, with the integer dot product tile D2 above.
+# A name is rows x columns; a trailing n sets NFIRST, a leading M sets MIX. "off" = no cooperative matrix, "D2" = our best tile without it.
+# short: 2 to 8 columns, matrix-vector shader (base) against this one (GGML_VK_MMV_MAX_COLS=1).
+# list (complete MUL_MAT list) and pp take their variants from $PPV: PPV="off D2 M16x16" sh run_dcm.sh pp
 # Finished steps are skipped on a restart. Do not run next to another run_*.sh.
 MIN_KB=3500000
 cd "$(dirname "$0")" || exit 1; mkdir -p out; bad=0
@@ -43,26 +45,36 @@ s_() { # name, args. Skips finished steps.
 T="./cm/test-backend-ops"; G="-o MUL_MAT -b Vulkan0 -p"
 OFF=GGML_VK_DISABLE_COOPMAT=1
 A=256,64,128,32,16,1,4,4,16
+D2="GGML_VK_WT_L=256,64,128,32,16,1,2,4,16 GGML_VK_BK_STEP=2"; [ -n "$TN" ] || TN=48,48
 V() { case $1 in
-  off) echo $OFF;; D2) echo $OFF GGML_VK_WT_L=256,64,128,32,16,1,2,4,16 GGML_VK_BK_STEP=2;;
-  *) t=${1%b}; echo GGML_VK_MALI_CM1_INT=4 GGML_VK_CM1_DIRECT=${t%x*},${t#*x}; case $1 in *b) echo GGML_VK_CM1_BLOAD=1;; esac;; esac; }
-ALL="off D2 8x16 8x16b 16x16 16x16b 32x16 32x16b 8x32 8x32b 16x32 16x32b"
+  off) echo $OFF;; D2) echo $OFF $D2;;
+  *) t=${1#M}; t=${t%n}; echo GGML_VK_MALI_CM1_INT=4 GGML_VK_CM1_DIRECT=${t%x*},${t#*x}
+     case $1 in *n) echo GGML_VK_CM1_NFIRST=1;; esac
+     case $1 in M*) echo GGML_VK_CM1_MIX=1 GGML_VK_TILE_N=$TN $D2;; esac;; esac; }
+ALL="off D2 4x16 8x16 12x16 16x16 16x16n 4x32 8x32 8x32n 16x32 4x64 8x64n"; QS="q8_0 q4_K q6_K q4_0"
 L="-ngl 99 -r 3"; Q3=$D/Qwen3-0.6B
 case $1 in
-test) for q in q8_0 q4_K q4_0; do for v in 8x16 8x16b 16x16b 32x16b 16x32b; do
-    s_ d_test_${q}_$v $(V $v) $T test $G "type_a=$q,.*m=(1536|256),n=(9|13|16|32|64|512),k"
-  done; done; grep -c FAIL out/d_test_*.log; true;;
-ops) for q in q8_0 q4_K q4_0; do for v in $ALL; do
-    s_ d_ops_${q}_$v $(V $v) $T perf $G "type_a=$q,.*m=1536,n=(9|16|32|64|512),k"
+test) for q in $QS; do for v in 4x16 12x16 16x16n 8x32 8x32n 4x64 8x64n M16x16; do
+    s_ e_test_${q}_$v $(V $v) $T test $G "type_a=$q,.*m=(1536|256),n=(9|13|16|32|64|512),k"
+  done; done; grep -c FAIL out/e_test_*.log; true;;
+ops) for q in $QS; do for v in $ALL; do
+    s_ e_ops_${q}_$v $(V $v) $T perf $G "type_a=$q,.*m=1536,n=(9|16|32|48|64|512),k"
   done; done;;
-stats) for q in q8_0 q4_K q4_0; do for v in 8x16b 16x16 16x16b 32x16b 16x32b; do
-    s_ d_stats_${q}_$v GGML_VK_PIPELINE_STATS=matmul_$(echo $q | tr K k)_q8_1 $(V $v) $T test $G "type_a=$q,.*m=256,n=64,k"
+short) for q in $QS; do
+    s_ e_short_${q}_base $OFF $T perf $G "type_a=$q,.*m=1536,n=(1|2|4|8|9),k"
+    for v in 8x16 16x16; do
+      s_ e_shortt_${q}_$v $(V $v) GGML_VK_MMV_MAX_COLS=1 $T test $G "type_a=$q,.*m=(1536|256),n=(1|2|4|8),k"
+      s_ e_short_${q}_$v $(V $v) GGML_VK_MMV_MAX_COLS=1 $T perf $G "type_a=$q,.*m=1536,n=(1|2|4|8|9),k"
+    done
+  done;;
+stats) for q in $QS; do for v in 4x16 8x16 16x16 8x32 4x64; do
+    s_ e_stats_${q}_$v GGML_VK_PIPELINE_STATS=matmul_$(echo $q | tr K k)_q8_1 $(V $v) $T test $G "type_a=$q,.*m=256,n=64,k"
   done; done;;
-list) for q in q8_0 q4_K q4_0; do for v in $PPV; do
-    s_ d_list_${q}_$v $(V $v) env -u PIXEL_SHAPES $T test $G "type_a=$q,"
-  done; done; grep -c FAIL out/d_list_*.log; true;;
-pp) for r in 1 2; do for f in Q8_0 Q4_K_M Q4_0; do for v in ${PPV:-off D2 16x16b}; do
-    s_ d_pp_${f}_${v}_$r $(V $v) ./cm/llama-bench -m $Q3-$f.gguf $L -p 16,32,128,512 -n 0
+list) for q in $QS; do for v in $PPV; do
+    s_ e_list_${q}_$v $(V $v) env -u PIXEL_SHAPES $T test $G "type_a=$q,"
+  done; done; grep -c FAIL out/e_list_*.log; true;;
+pp) for r in 1 2; do for f in Q4_K_M Q8_0 Q4_0; do for v in ${PPV:-off D2 M16x16}; do
+    s_ e_pp_${f}_${v}_$r $(V $v) ./cm/llama-bench -m $Q3-$f.gguf $L -p 9,16,32,48,64,128,512 -n 0
   done; done; done;;
-all) for p in test ops stats; do echo "#### $p"; sh ./run_dcm.sh $p || exit 1; done; echo "#### END";;
+all) for p in test ops short stats; do echo "#### $p"; sh ./run_dcm.sh $p || exit 1; done; echo "#### END";;
 esac

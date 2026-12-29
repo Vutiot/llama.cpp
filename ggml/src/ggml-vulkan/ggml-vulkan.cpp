@@ -3185,6 +3185,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #define BF16_MATMUL_SHADERS(NATIVE, SW) (device->bf16_native ? MATMUL_SHADERS(NATIVE) : MATMUL_SHADERS(SW))
 
     using spec_fn_t = std::function<std::vector<uint32_t>(const std::vector<uint32_t>&, bool)>;
+    // LOCAL TEST ONLY: when set, tile 0 uses these shaders instead
+    const vk_matmul_shaders * tile0_shaders = nullptr;
     auto const &create_mm_pipelines = [&](
         vk_matmul_pipeline_key key,
         const std::vector<vk_tile_config>& tile_configs,
@@ -3202,8 +3204,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         for (const ggml_type type_d : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
             // The bf16-dst variants declare an extra weight-scale binding.
             const uint32_t param_count_d = param_count + (type_d == GGML_TYPE_BF16 ? 1u : 0u);
-            const auto& shader = type_d == GGML_TYPE_BF16 ? shaders.bf16 : shaders.f32;
-            if (type_d == GGML_TYPE_BF16 && !shader.data) {
+            const auto& shader_all = type_d == GGML_TYPE_BF16 ? shaders.bf16 : shaders.f32;
+            if (type_d == GGML_TYPE_BF16 && !shader_all.data) {
                 continue;
             }
 
@@ -3213,6 +3215,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const bool first_call = vec.empty();
             for (size_t i = 0; i < tile_configs.size(); i++) {
                 const auto& tc = tile_configs[i];
+                const auto& shader = i > 0 || !tile0_shaders ? shader_all : type_d == GGML_TYPE_BF16 ? tile0_shaders->bf16 : tile0_shaders->f32;
                 if (tc.narrow_n_max != 0 && (key.mul_mat_id || device->disable_narrow_mul_mat)) {
                     continue;
                 }
@@ -3376,9 +3379,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             create_mm_pipelines(key, tc, name, shaders, pc_size, pc, mmq_spec, false, rsgs > 0, rsgs, false);
         }
     };
-    // LOCAL TEST ONLY: GGML_VK_CM1_DIRECT=bm,bn uses one int8 cooperative matrix tile without shared memory for Q8_0, Q4_0 and Q4_K,
+    // LOCAL TEST ONLY: GGML_VK_CM1_DIRECT=bm,bn uses an int8 cooperative matrix tile without shared memory for Q8_0, Q4_0, Q4_K and Q6_K,
     // together with GGML_VK_MALI_CM1_INT=4. GGML_VK_CM1_EMU=1 replaces the matrices by shared memory, for any GPU with coopmat off.
-    // GGML_VK_CM1_BLOAD=1 loads whole activation matrices when the tile is full.
+    // It serves every length, or only the small tile with GGML_VK_CM1_MIX=1: the large tile is then the integer dot product one
+    // (see GGML_VK_WT_L, GGML_VK_BK_STEP and GGML_VK_MMQ_VEC) above GGML_VK_TILE_N columns.
+    // GGML_VK_CM1_NFIRST=1 changes the order of the workgroups.
     uint32_t direct_tile[2] = {};
     if (const char * v = getenv("GGML_VK_CM1_DIRECT")) {
         if (sscanf(v, "%u,%u", &direct_tile[0], &direct_tile[1]) != 2 || !direct_tile[0] || direct_tile[0] % 4 || !direct_tile[1] || direct_tile[1] % 16) {
@@ -3387,34 +3392,57 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         fprintf(stderr, "GGML_VK_CM1_DIRECT = %s\n", v);
     }
     static const bool direct_emu = ggml_vk_test_env("GGML_VK_CM1_EMU", 0) != 0;
-    static const uint32_t direct_bload = ggml_vk_test_env("GGML_VK_CM1_BLOAD", 0) != 0 ? 1u : 0u;
-    auto create_direct = [&](ggml_type type, const std::string& name, const vk_matmul_shaders& shaders) {
+    static const uint32_t direct_n_first = ggml_vk_test_env("GGML_VK_CM1_NFIRST", 0) != 0 ? 1u : 0u;
+    static const bool direct_mix = ggml_vk_test_env("GGML_VK_CM1_MIX", 0) != 0;
+    static const bool mmq_vec = ggml_vk_test_env("GGML_VK_MMQ_VEC", 0) != 0;
+    auto create_direct = [&](ggml_type type, const std::string& name, const vk_matmul_shaders& shaders, const vk_matmul_shaders& large_shaders) {
         const uint32_t bm = direct_tile[0], bn = direct_tile[1];
-        const std::vector<uint32_t> wt = { 16, bm, bn, 32, bm, bn, 1, 4, 16, 16, 16, 0, 0, direct_bload };
-        spec_fn_t identity = [](const std::vector<uint32_t>& w, bool) { return w; };
-        create_mm_pipelines({type, GGML_TYPE_Q8_1, false, false}, {{wt, {bm, bn, 1}, 32}}, name, shaders, sizeof(vk_mat_mat_push_constants), 3, identity, false, false, 0, false);
+        const std::vector<uint32_t> wt = { 16, bm, bn, 32, bm, bn, 1, 4, 16, 16, 16, 0, 0, direct_n_first };
+        std::vector<vk_tile_config> tc = {{wt, {bm, bn, 1}, 32}};
+        if (direct_mix) {
+            const auto & l = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K ? l_warptile_mmq_int_k : l_warptile_mmq_int;
+            if (ggml_vk_matmul_int_shmem_support(device, l, false, type)) {
+                tc.push_back({l, l_mmq_wg_denoms, l_align});
+            } else {
+                fprintf(stderr, "GGML_VK_CM1_MIX: the large tile does not fit for %s\n", ggml_type_name(type));
+            }
+        }
+        spec_fn_t spec = [&](const std::vector<uint32_t>& w, bool) {
+            std::vector<uint32_t> v = w;
+            if (w.size() == 11) {
+                v.push_back(ggml_vk_mmq_use_sudot(device) ? 1u : 0u);
+                v.push_back(0);
+                v.push_back(ggml_vk_test_bk_step());
+                v.push_back(ggml_vk_test_b_direct() ? 1u : 0u);
+                v.push_back(ggml_vk_test_a_direct() ? 1u : 0u);
+            }
+            return v;
+        };
+        tile0_shaders = &shaders;
+        create_mm_pipelines({type, GGML_TYPE_Q8_1, false, false}, tc, name, large_shaders, sizeof(vk_mat_mat_push_constants), 3, spec, false, false, 0, false);
+        tile0_shaders = nullptr;
     };
     auto create_mmq_int = [&]() {
-        // LOCAL TEST ONLY: ivec4 shared memory for Q4_0, Q8_0 and Q4_K, not for devices that need MMQ_SUDOT
-        static const bool mmq_vec = ggml_vk_test_env("GGML_VK_MMQ_VEC", 0) != 0;
+        // LOCAL TEST ONLY: mmq_vec = ivec4 shared memory for Q4_0, Q8_0 and Q4_K, not for devices that need MMQ_SUDOT
         std::vector<vk_tile_config> tc_mmq_int = {{s_warptile_mmq_int, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int, l_mmq_wg_denoms, l_align}};
         std::vector<vk_tile_config> tc_mmq_int_k = {{s_warptile_mmq_int_k, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int_k, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int_k, l_mmq_wg_denoms, l_align}};
         sg_create_mmq({GGML_TYPE_Q2_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q2_0_q8_1", MATMUL_SHADERS(matmul_q2_0_q8_1), sizeof(vk_mat_mat_push_constants), 3);
-        if (direct_tile[0] && direct_emu) { create_direct(GGML_TYPE_Q4_0, "matmul_q4_0_q8_1", MATMUL_SHADERS(matmul_emu_q4_0_q8_1)); } else
+        if (direct_tile[0] && direct_emu) { create_direct(GGML_TYPE_Q4_0, "matmul_q4_0_q8_1", MATMUL_SHADERS(matmul_emu_q4_0_q8_1), mmq_vec ? MATMUL_SHADERS(matmul_vec_q4_0_q8_1) : MATMUL_SHADERS(matmul_q4_0_q8_1)); } else
         sg_create_mmq({GGML_TYPE_Q4_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q4_0_q8_1", mmq_vec ? MATMUL_SHADERS(matmul_vec_q4_0_q8_1) : MATMUL_SHADERS(matmul_q4_0_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q4_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q4_1_q8_1", MATMUL_SHADERS(matmul_q4_1_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q5_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q5_0_q8_1", MATMUL_SHADERS(matmul_q5_0_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q5_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q5_1_q8_1", MATMUL_SHADERS(matmul_q5_1_q8_1), sizeof(vk_mat_mat_push_constants), 3);
-        if (direct_tile[0] && direct_emu) { create_direct(GGML_TYPE_Q8_0, "matmul_q8_0_q8_1", MATMUL_SHADERS(matmul_emu_q8_0_q8_1)); } else
+        if (direct_tile[0] && direct_emu) { create_direct(GGML_TYPE_Q8_0, "matmul_q8_0_q8_1", MATMUL_SHADERS(matmul_emu_q8_0_q8_1), mmq_vec ? MATMUL_SHADERS(matmul_vec_q8_0_q8_1) : MATMUL_SHADERS(matmul_q8_0_q8_1)); } else
         sg_create_mmq({GGML_TYPE_Q8_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q8_0_q8_1", mmq_vec ? MATMUL_SHADERS(matmul_vec_q8_0_q8_1) : MATMUL_SHADERS(matmul_q8_0_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_MXFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_mxfp4_q8_1", MATMUL_SHADERS(matmul_mxfp4_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_iq4_nl_q8_1", MATMUL_SHADERS(matmul_iq4_nl_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_iq4_xs_q8_1", MATMUL_SHADERS(matmul_iq4_xs_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q2_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q2_k_q8_1", MATMUL_SHADERS(matmul_q2_k_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q3_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q3_k_q8_1", MATMUL_SHADERS(matmul_q3_k_q8_1), sizeof(vk_mat_mat_push_constants), 3);
-        if (direct_tile[0] && direct_emu) { create_direct(GGML_TYPE_Q4_K, "matmul_q4_k_q8_1", MATMUL_SHADERS(matmul_emu_q4_k_q8_1)); } else
+        if (direct_tile[0] && direct_emu) { create_direct(GGML_TYPE_Q4_K, "matmul_q4_k_q8_1", MATMUL_SHADERS(matmul_emu_q4_k_q8_1), mmq_vec ? MATMUL_SHADERS(matmul_vec_q4_k_q8_1) : MATMUL_SHADERS(matmul_q4_k_q8_1)); } else
         sg_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q4_k_q8_1", mmq_vec ? MATMUL_SHADERS(matmul_vec_q4_k_q8_1) : MATMUL_SHADERS(matmul_q4_k_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q5_k_q8_1", MATMUL_SHADERS(matmul_q5_k_q8_1), sizeof(vk_mat_mat_push_constants), 3);
+        if (direct_tile[0] && direct_emu) { create_direct(GGML_TYPE_Q6_K, "matmul_q6_k_q8_1", MATMUL_SHADERS(matmul_emu_q6_k_q8_1), MATMUL_SHADERS(matmul_q6_k_q8_1)); } else
         sg_create_mmq({GGML_TYPE_Q6_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_q6_k_q8_1", MATMUL_SHADERS(matmul_q6_k_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_IQ3_S, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_iq3_s_q8_1", MATMUL_SHADERS(matmul_iq3_s_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_IQ2_S, GGML_TYPE_Q8_1, false, false}, tc_mmq_int_k, "matmul_iq2_s_q8_1", MATMUL_SHADERS(matmul_iq2_s_q8_1), sizeof(vk_mat_mat_push_constants), 3);
@@ -3720,20 +3748,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef X_CM1
 
         if (device->coopmat_int_support && (rdna3 || rdna4 || cm1_int_xe2 || mali_cm1_int)) {
-            if (direct_tile[0] && mali_cm1_int) { create_direct(GGML_TYPE_Q4_0, "matmul_q4_0_q8_1", MATMUL_SHADERS(matmul_direct_q4_0_q8_1_cm1)); } else
+            if (direct_tile[0] && mali_cm1_int) { create_direct(GGML_TYPE_Q4_0, "matmul_q4_0_q8_1", MATMUL_SHADERS(matmul_direct_q4_0_q8_1_cm1), mmq_vec ? MATMUL_SHADERS(matmul_vec_q4_0_q8_1) : MATMUL_SHADERS(matmul_q4_0_q8_1)); } else
             cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_0_q8_1",   MATMUL_SHADERS(matmul_q4_0_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_1_q8_1",   MATMUL_SHADER_F32(matmul_q4_1_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3); }
             cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_0_q8_1",   MATMUL_SHADERS(matmul_q5_0_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_1_q8_1",   MATMUL_SHADER_F32(matmul_q5_1_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3); }
-            if (direct_tile[0] && mali_cm1_int) { create_direct(GGML_TYPE_Q8_0, "matmul_q8_0_q8_1", MATMUL_SHADERS(matmul_direct_q8_0_q8_1_cm1)); } else
+            if (direct_tile[0] && mali_cm1_int) { create_direct(GGML_TYPE_Q8_0, "matmul_q8_0_q8_1", MATMUL_SHADERS(matmul_direct_q8_0_q8_1_cm1), mmq_vec ? MATMUL_SHADERS(matmul_vec_q8_0_q8_1) : MATMUL_SHADERS(matmul_q8_0_q8_1)); } else
             cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q8_0_q8_1",   MATMUL_SHADERS(matmul_q8_0_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3);
             cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_nl_q8_1", MATMUL_SHADERS(matmul_iq4_nl_q8_1_cm1), sizeof(vk_mat_mat_push_constants), 3);
             cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_xs_q8_1", MATMUL_SHADERS(matmul_iq4_xs_q8_1_cm1), sizeof(vk_mat_mat_push_constants), 3);
             cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_mxfp4_q8_1",  MATMUL_SHADERS(matmul_mxfp4_q8_1_cm1),  sizeof(vk_mat_mat_push_constants), 3);
             cm1_create_mmq({GGML_TYPE_Q3_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q3_k_q8_1",   MATMUL_SHADERS(matmul_q3_k_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3);
-            if (direct_tile[0] && mali_cm1_int) { create_direct(GGML_TYPE_Q4_K, "matmul_q4_k_q8_1", MATMUL_SHADERS(matmul_direct_q4_k_q8_1_cm1)); } else
+            if (direct_tile[0] && mali_cm1_int) { create_direct(GGML_TYPE_Q4_K, "matmul_q4_k_q8_1", MATMUL_SHADERS(matmul_direct_q4_k_q8_1_cm1), mmq_vec ? MATMUL_SHADERS(matmul_vec_q4_k_q8_1) : MATMUL_SHADERS(matmul_q4_k_q8_1)); } else
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_k_q8_1",   MATMUL_SHADER_F32(matmul_q4_k_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3); }
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_k_q8_1",   MATMUL_SHADER_F32(matmul_q5_k_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3); }
+            if (direct_tile[0] && mali_cm1_int) { create_direct(GGML_TYPE_Q6_K, "matmul_q6_k_q8_1", MATMUL_SHADERS(matmul_direct_q6_k_q8_1_cm1), MATMUL_SHADERS(matmul_q6_k_q8_1)); } else
             cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1",   MATMUL_SHADERS(matmul_q6_k_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_nvfp4_q8_1",  MATMUL_SHADER_F32(matmul_nvfp4_q8_1_cm1),  sizeof(vk_mat_mat_push_constants), 3); }
         }

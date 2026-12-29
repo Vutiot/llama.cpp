@@ -997,7 +997,7 @@ static bool add_pixel_cases(std::vector<std::unique_ptr<test_case>> & test_cases
     }
     for (ggml_type t : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
         for (auto mk : std::vector<std::array<int64_t, 2>>{ { 1536, 6144 }, { 6144, 1536 }, { 2048, 1536 }, { 256, 1536 } }) {
-            for (int n : {1, 8, 9, 13, 16, 32, 64, 128, 256, 512}) {
+            for (int n : {1, 2, 4, 8, 9, 13, 16, 32, 48, 64, 128, 256, 512}) {
                 test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk[0], n, mk[1], {1, 1}, {1, 1}));
             }
         }

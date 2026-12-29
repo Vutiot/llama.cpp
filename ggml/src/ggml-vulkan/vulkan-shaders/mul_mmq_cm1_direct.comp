@@ -31,7 +31,6 @@ layout (binding = 0) readonly buffer A_PACKED128 {block_q4_K_packed128 data_a_pa
 layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16[];};
 #endif
 layout (binding = 1) readonly buffer B {block_q8_1_x4_packed128 data_b[];};
-layout (binding = 1) readonly buffer B_V {ivec4 data_b_v[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #if defined(DATA_D_BF16)
 layout (binding = 4) readonly buffer SCALE {float data_scale[];};
@@ -63,13 +62,19 @@ layout (push_constant) uniform parameter
 
 layout (constant_id = 1) const uint BM = 16; // multiple of 4
 layout (constant_id = 2) const uint BN = 16; // multiple of 16
-layout (constant_id = 13) const bool B_COOPMAT_LOAD = false;
+layout (constant_id = 13) const bool N_FIRST = false;   // neighbouring workgroups share the weights instead of the activations
 
 #define BK 32
 const uint RG = BM / 4;
 const uint CG = BN / 16;
 
 #include "mul_weight_scale.glsl"
+
+#if defined(DATA_A_Q6_K)
+#define TWO_SCALES  // one scale for 16 weights: dm holds both
+#elif !defined(DATA_A_Q8_0)
+#define HAS_MIN     // dm.y * (sum of the activations) has to be subtracted
+#endif
 
 #ifdef EMULATE
 shared i8vec4 emu_a[2][16];
@@ -83,22 +88,40 @@ shared i8vec4 emu_b[2][16][4];
 #endif
 
 // The 4 weights of this lane in each half of a 32-weight block
-void load_a(const uint ib, const uint lane_col, const bool in_bounds, out int32_t q0, out int32_t q1, out vec2 dm) {
+void load_a(const uint ib, const uint lane_col, const bool in_bounds, out int32_t q0, out int32_t q1, out f16vec2 dm) {
     q0 = q1 = 0;
-    dm = vec2(0.0);
+    dm = f16vec2(0.0);
     if (!in_bounds) {
         return;
     }
 #if defined(DATA_A_Q8_0)
     q0 = pack32(i16vec2(data_a_packed16[ib].qs[lane_col * 2    ], data_a_packed16[ib].qs[lane_col * 2 + 1]));
     q1 = pack32(i16vec2(data_a_packed16[ib].qs[lane_col * 2 + 8], data_a_packed16[ib].qs[lane_col * 2 + 9]));
-    dm.x = float(data_a_packed16[ib].d);
+    dm.x = data_a_packed16[ib].d;
 #elif defined(DATA_A_Q4_0)
     const uint32_t v = pack32(u16vec2(data_a_packed16[ib].qs[lane_col * 2], data_a_packed16[ib].qs[lane_col * 2 + 1]));
     q0 = int32_t(v & 0x0F0F0F0F);
     q1 = int32_t((v >> 4) & 0x0F0F0F0F);
-    dm.x = float(data_a_packed16[ib].d);
-    dm.y = 8.0 * dm.x;
+    dm.x = data_a_packed16[ib].d;
+    dm.y = float16_t(8.0) * dm.x;
+#elif defined(DATA_A_Q6_K)
+    const uint ib_k = ib / 8;
+    const uint sb = ib % 8;
+    const uint il = (sb / 4) * 16 + (sb % 2) * 8 + lane_col;    // two 16-bit values per group of 4 weights
+    const uint shift_l = ((sb % 4) / 2) * 4;
+    const uint ih = (sb / 4) * 8 + lane_col;
+    const uint shift_h = (sb % 4) * 2;
+    const uint32_t l0 = pack32(u16vec2(data_a_packed16[ib_k].ql[il * 2    ], data_a_packed16[ib_k].ql[il * 2 + 1]));
+    const uint32_t l1 = pack32(u16vec2(data_a_packed16[ib_k].ql[il * 2 + 8], data_a_packed16[ib_k].ql[il * 2 + 9]));
+    const uint32_t h0 = pack32(u16vec2(data_a_packed16[ib_k].qh[ih * 2    ], data_a_packed16[ib_k].qh[ih * 2 + 1]));
+    const uint32_t h1 = pack32(u16vec2(data_a_packed16[ib_k].qh[ih * 2 + 8], data_a_packed16[ib_k].qh[ih * 2 + 9]));
+    const uint32_t u0 = ((l0 >> shift_l) & 0x0F0F0F0F) | (((h0 >> shift_h) & 0x03030303) << 4);
+    const uint32_t u1 = ((l1 >> shift_l) & 0x0F0F0F0F) | (((h1 >> shift_h) & 0x03030303) << 4);
+    // minus 32 in each byte: 0..63 plus 0xE0 cannot carry into the next byte
+    q0 = int32_t(((u0 & 0x1F1F1F1F) | ((~u0 & 0x20202020) * 7u)));
+    q1 = int32_t(((u1 & 0x1F1F1F1F) | ((~u1 & 0x20202020) * 7u)));
+    const i8vec2 sc = unpack8(data_a_packed16[ib_k].scales[sb]);
+    dm = f16vec2(vec2(sc) * float(data_a_packed16[ib_k].d));
 #else // Q4_K
     const uint ib_k = ib / 8;
     const uint sb = ib % 8;
@@ -115,7 +138,7 @@ void load_a(const uint ib, const uint lane_col, const bool in_bounds, out int32_
         const uint l = head.w >> s;
         scale = uvec2(l & 0xFu, (l >> 4) & 0xFu) | (((uvec2(head.y, head.z) >> s) & 0xC0u) >> 2);
     }
-    dm = unpackHalf2x16(head.x) * vec2(scale);
+    dm = f16vec2(unpackHalf2x16(head.x) * vec2(scale));
 #endif
 }
 
@@ -126,9 +149,18 @@ void main() {
     const uint batch_idx_a = (i13 / p.broadcast3) * p.ne02 + i12 / p.broadcast2;
 
     const uint blocks_m = (p.M + BM - 1) / BM;
-    const uint ir = gl_WorkGroupID.x % blocks_m;
-    const uint ik = gl_WorkGroupID.x / blocks_m;
-    const uint ic = gl_WorkGroupID.y;
+    uint tile_mk = gl_WorkGroupID.x;
+    uint ic = gl_WorkGroupID.y;
+    if (N_FIRST) {
+        // stripes of 8 tiles along N, as in mul_mmq.comp
+        const uint stripe_start = (gl_WorkGroupID.y / 8u) * 8u;
+        const uint stripe_n = min(8u, gl_NumWorkGroups.y - stripe_start);
+        const uint tile_idx = (gl_WorkGroupID.y - stripe_start) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        tile_mk = tile_idx / stripe_n;
+        ic = stripe_start + tile_idx % stripe_n;
+    }
+    const uint ir = tile_mk % blocks_m;
+    const uint ik = tile_mk / blocks_m;
 
     const uint lane_row = LANE / 4;
     const uint lane_col = LANE % 4;
@@ -141,86 +173,97 @@ void main() {
     uint pos_a = (batch_idx_a * p.batch_stride_a + (ir * BM + lane_row) * p.stride_a + start_k) / BK;
     uint pos_b = (batch_idx * p.batch_stride_b + ic * BN * p.stride_b + start_k) / BK;
 
-    // A cooperative matrix load has one stride for all columns and must stay inside the buffer
-    const bool b_cm = B_COOPMAT_LOAD && sb % 4 == 0 && (ic + 1) * BN <= p.N;
-
     vec4 sums[RG * CG];
     [[unroll]] for (uint i = 0; i < RG * CG; i++) {
         sums[i] = vec4(0.0);
     }
 
+    // With one group of columns the weights are used once, so load them late to save registers
+    int32_t a_q0[CG > 1 ? RG : 1], a_q1[CG > 1 ? RG : 1];
+    f16vec2 a_dm[CG > 1 ? RG : 1];
+
     for (uint block = start_k; block < end_k; block += BK) {
+        [[unroll]] for (uint r = 0; r < RG && CG > 1; r++) {
+            load_a(pos_a + r * 4 * sa, lane_col, ir * BM + r * 4 + lane_row < p.M, a_q0[r], a_q1[r], a_dm[r]);
+        }
+
         [[unroll]] for (uint c = 0; c < CG; c++) {
-            vec4 b_d, b_s;
+            f16vec4 b_d;
+#ifdef HAS_MIN
+            f16vec4 b_s;
+#endif
 #ifndef EMULATE
-            MAT_B b0 = MAT_B(int8_t(0));
-            MAT_B b1 = MAT_B(int8_t(0));
+            MAT_B b0;
+            MAT_B b1;
 #endif
             [[unroll]] for (uint i = 0; i < 4; i++) {
                 const uint ib = pos_b + (c * 16 + lane_col + 4 * i) * sb;
-                const vec2 ds = vec2(data_b[ib / 4].ds[ib % 4]);
-                b_d[i] = ds.x;
-                b_s[i] = ds.y;
+                b_d[i] = data_b[ib / 4].ds[ib % 4].x;
+#ifdef HAS_MIN
+                b_s[i] = data_b[ib / 4].ds[ib % 4].y;
+#endif
+                const i8vec4 q0 = unpack8(data_b[ib / 4].qs[(ib % 4) * 2    ][lane_row]);
+                const i8vec4 q1 = unpack8(data_b[ib / 4].qs[(ib % 4) * 2 + 1][lane_row]);
 #ifdef EMULATE
-                emu_b[0][LANE][i] = unpack8(data_b[ib / 4].qs[(ib % 4) * 2    ][lane_row]);
-                emu_b[1][LANE][i] = unpack8(data_b[ib / 4].qs[(ib % 4) * 2 + 1][lane_row]);
+                emu_b[0][LANE][i] = q0;
+                emu_b[1][LANE][i] = q1;
 #else
-                if (!b_cm) {
-                    const i8vec4 q0 = unpack8(data_b[ib / 4].qs[(ib % 4) * 2    ][lane_row]);
-                    const i8vec4 q1 = unpack8(data_b[ib / 4].qs[(ib % 4) * 2 + 1][lane_row]);
-                    [[unroll]] for (uint j = 0; j < 4; j++) {
-                        b0[i * 4 + j] = q0[j];
-                        b1[i * 4 + j] = q1[j];
-                    }
+                [[unroll]] for (uint j = 0; j < 4; j++) {
+                    b0[i * 4 + j] = q0[j];
+                    b1[i * 4 + j] = q1[j];
                 }
 #endif
             }
-#ifndef EMULATE
-            if (b_cm) {
-                // 9 vectors per group of 4 blocks: the scales, then 2 for each block
-                const uint ib = pos_b + c * 16 * sb;
-                const uint iv = (ib / 4) * 9 + 1 + (ib % 4) * 2;
-                coopMatLoad(b0, data_b_v, iv,     (sb / 4) * 9, gl_CooperativeMatrixLayoutColumnMajor);
-                coopMatLoad(b1, data_b_v, iv + 1, (sb / 4) * 9, gl_CooperativeMatrixLayoutColumnMajor);
-            }
-#endif
 
             [[unroll]] for (uint r = 0; r < RG; r++) {
-                int32_t q0, q1;
-                vec2 dm;
-                load_a(pos_a + r * 4 * sa, lane_col, ir * BM + r * 4 + lane_row < p.M, q0, q1, dm);
+                if (CG == 1) {
+                    load_a(pos_a + r * 4 * sa, lane_col, ir * BM + r * 4 + lane_row < p.M, a_q0[0], a_q1[0], a_dm[0]);
+                }
+                const uint ra = CG > 1 ? r : 0;
+                const i8vec4 v0 = unpack8(a_q0[ra]);
+                const i8vec4 v1 = unpack8(a_q1[ra]);
+                const vec2 dm = vec2(a_dm[ra]);
 
-                ivec4 acc;
+                ivec4 acc0, acc1;
 #ifdef EMULATE
-                emu_a[0][LANE] = unpack8(q0);
-                emu_a[1][LANE] = unpack8(q1);
+                emu_a[0][LANE] = v0;
+                emu_a[1][LANE] = v1;
                 barrier();
                 [[unroll]] for (uint e = 0; e < 4; e++) {
-                    acc[e] = 0;
+                    acc0[e] = acc1[e] = 0;
                     [[unroll]] for (uint k = 0; k < 16; k++) {
                         // element (lane_row, k) of A and (k, lane_col + 4e) of B
                         const uint ta = lane_row * 4 + k / 4;
                         const uint tb = (k / 4) * 4 + lane_col;
-                        acc[e] += int(emu_a[0][ta][k % 4]) * int(emu_b[0][tb][e][k % 4]) + int(emu_a[1][ta][k % 4]) * int(emu_b[1][tb][e][k % 4]);
+                        acc0[e] += int(emu_a[0][ta][k % 4]) * int(emu_b[0][tb][e][k % 4]);
+                        acc1[e] += int(emu_a[1][ta][k % 4]) * int(emu_b[1][tb][e][k % 4]);
                     }
                 }
                 barrier();
 #else
-                const i8vec4 v0 = unpack8(q0), v1 = unpack8(q1);
-                MAT_A a0 = MAT_A(int8_t(0));
-                MAT_A a1 = MAT_A(int8_t(0));
+                MAT_A a0;
+                MAT_A a1;
                 [[unroll]] for (uint e = 0; e < 4; e++) {
                     a0[e] = v0[e];
                     a1[e] = v1[e];
                 }
                 MAT_C m = coopMatMulAdd(a0, b0, MAT_C(0));
-                m = coopMatMulAdd(a1, b1, m);
-                acc = ivec4(m[0], m[1], m[2], m[3]);
-#endif
-#if defined(DATA_A_Q8_0)
-                sums[r * CG + c] += vec4(acc) * (dm.x * b_d);
+#ifdef TWO_SCALES
+                acc0 = ivec4(m[0], m[1], m[2], m[3]);
+                m = MAT_C(0);
 #else
-                sums[r * CG + c] += vec4(acc) * (dm.x * b_d) - dm.y * b_s;
+                acc0 = ivec4(0);
+#endif
+                m = coopMatMulAdd(a1, b1, m);
+                acc1 = ivec4(m[0], m[1], m[2], m[3]);
+#endif
+#ifdef TWO_SCALES
+                sums[r * CG + c] += (vec4(acc0) * dm.x + vec4(acc1) * dm.y) * vec4(b_d);
+#else
+                sums[r * CG + c] += vec4(acc0 + acc1) * (dm.x * vec4(b_d));
+#endif
+#ifdef HAS_MIN
+                sums[r * CG + c] -= dm.y * vec4(b_s);
 #endif
             }
         }
