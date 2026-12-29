@@ -6,6 +6,7 @@
 # A name is rows x columns; a trailing n sets NFIRST, a leading M sets MIX. "off" = no cooperative matrix, "D2" = our best tile without it.
 # short: 2 to 8 columns, matrix-vector shader (base) against this one (GGML_VK_MMV_MAX_COLS=1).
 # list (complete MUL_MAT list) and pp take their variants from $PPV: PPV="off D2 M16x16" sh run_dcm.sh pp
+# A leading A sets GGML_VK_CM1_AUTO: like M, with switch points for each type, also against the matrix-vector shader.
 # Finished steps are skipped on a restart. Do not run next to another run_*.sh.
 MIN_KB=3500000
 cd "$(dirname "$0")" || exit 1; mkdir -p out; bad=0
@@ -48,9 +49,9 @@ A=256,64,128,32,16,1,4,4,16
 D2="GGML_VK_WT_L=256,64,128,32,16,1,2,4,16 GGML_VK_BK_STEP=2"; [ -n "$TN" ] || TN=48,48
 V() { case $1 in
   off) echo $OFF;; D2) echo $OFF $D2;;
-  *) t=${1#M}; t=${t%n}; echo GGML_VK_MALI_CM1_INT=4 GGML_VK_CM1_DIRECT=${t%x*},${t#*x}
+  *) t=${1#[MA]}; t=${t%n}; echo GGML_VK_MALI_CM1_INT=4 GGML_VK_CM1_DIRECT=${t%x*},${t#*x}
      case $1 in *n) echo GGML_VK_CM1_NFIRST=1;; esac
-     case $1 in M*) echo GGML_VK_CM1_MIX=1 GGML_VK_TILE_N=$TN $D2;; esac;; esac; }
+     case $1 in M*) echo GGML_VK_CM1_MIX=1 GGML_VK_TILE_N=$TN $D2;; A*) echo GGML_VK_CM1_AUTO=1 $D2;; esac;; esac; }
 ALL="off D2 4x16 8x16 12x16 16x16 16x16n 4x32 8x32 8x32n 16x32 4x64 8x64n"; QS="q8_0 q4_K q6_K q4_0"
 L="-ngl 99 -r 3"; Q3=$D/Qwen3-0.6B
 case $1 in

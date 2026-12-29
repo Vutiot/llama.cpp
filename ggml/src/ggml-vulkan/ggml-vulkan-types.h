@@ -363,6 +363,7 @@ struct vk_matmul_pipeline_pair {
     vk_pipeline aligned_k_tail;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t switch_n = 0; // LOCAL TEST ONLY: last n of the first tile
 };
 
 struct vk_tile_config {
@@ -370,6 +371,7 @@ struct vk_tile_config {
     std::array<uint32_t, 3> wg_denoms;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t switch_n = 0;
 };
 
 // Order of the Xe2 int8 coopmat tiles, matmul_id only has the first three

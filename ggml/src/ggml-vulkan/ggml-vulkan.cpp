@@ -1927,6 +1927,25 @@ static bool ggml_vk_test_a_direct() {
     return v;
 }
 
+// LOCAL TEST ONLY: GGML_VK_CM1_AUTO=1 = GGML_VK_CM1_MIX with the limits measured on a Mali-G715 for each type
+static bool ggml_vk_test_cm1_auto() {
+    static const bool v = ggml_vk_test_env("GGML_VK_CM1_AUTO", 0) != 0;
+    return v;
+}
+
+// most columns for the direct cooperative matrix tile, the integer dot product tile takes more
+static uint32_t ggml_vk_test_cm1_switch(ggml_type type) {
+    return type == GGML_TYPE_Q6_K ? 32 : type == GGML_TYPE_Q8_0 ? 48 : 64;
+}
+
+// most columns for the matrix-vector shader, 0 = unchanged
+static uint32_t ggml_vk_test_cm1_mv_cols(ggml_type type) {
+    if (!ggml_vk_test_cm1_auto()) {
+        return 0;
+    }
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K ? 2 : type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q6_K ? 4 : 0;
+}
+
 static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
     if (device->coopmat2 && !device->disable_narrow_mul_mat) {
         return 4;
@@ -3229,6 +3248,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     vk_matmul_pipeline_pair pair{};
                     pair.align = tc.align;
                     pair.narrow_n_max = tc.narrow_n_max;
+                    pair.switch_n = tc.switch_n;
                     if (!key.stream_k) {
                         pair.unaligned = std::make_shared<vk_pipeline_struct>();
                     }
@@ -3393,7 +3413,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     static const bool direct_emu = ggml_vk_test_env("GGML_VK_CM1_EMU", 0) != 0;
     static const uint32_t direct_n_first = ggml_vk_test_env("GGML_VK_CM1_NFIRST", 0) != 0 ? 1u : 0u;
-    static const bool direct_mix = ggml_vk_test_env("GGML_VK_CM1_MIX", 0) != 0;
+    static const bool direct_mix = ggml_vk_test_env("GGML_VK_CM1_MIX", 0) != 0 || ggml_vk_test_cm1_auto();
     static const bool mmq_vec = ggml_vk_test_env("GGML_VK_MMQ_VEC", 0) != 0;
     auto create_direct = [&](ggml_type type, const std::string& name, const vk_matmul_shaders& shaders, const vk_matmul_shaders& large_shaders) {
         const uint32_t bm = direct_tile[0], bn = direct_tile[1];
@@ -3403,6 +3423,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const auto & l = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K ? l_warptile_mmq_int_k : l_warptile_mmq_int;
             if (ggml_vk_matmul_int_shmem_support(device, l, false, type)) {
                 tc.push_back({l, l_mmq_wg_denoms, l_align});
+                tc[0].switch_n = ggml_vk_test_cm1_auto() ? ggml_vk_test_cm1_switch(type) : 0;
             } else {
                 fprintf(stderr, "GGML_VK_CM1_MIX: the large tile does not fit for %s\n", ggml_type_name(type));
             }
@@ -4127,6 +4148,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
             uint32_t last = (uint32_t)configs.size() - 1;
             while (last > 0 && configs[last].narrow_n_max != 0) --last;
+            if (configs[0].switch_n != 0) {
+                return n <= configs[0].switch_n ? 0 : last;
+            }
             // LOCAL TEST ONLY: GGML_VK_TILE_N=a,b uses the small tile up to n=a and the medium tile up to n=b
             static const std::array<uint32_t, 2> cross = [] {
                 std::array<uint32_t, 2> c = { 32, 64 };
@@ -10047,6 +10071,10 @@ static uint32_t ggml_vk_fp8_max_m_rows(const vk_device & device, const ggml_tens
 static bool ggml_vk_use_mul_mat_vec(const vk_device & device, const ggml_tensor * dst, bool allow_native_fp8) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
+
+    if (const uint32_t mv_cols = ggml_vk_test_cm1_mv_cols(src0->type); mv_cols != 0 && src1->type == GGML_TYPE_F32 && dst->ne[1] > mv_cols) {
+        return false;
+    }
 
     // Multiple columns require a single batch.
     if (dst->ne[1] != 1 && (dst->ne[1] > ggml_vk_mul_mat_vec_max_cols(device) || src1->ne[2] != 1 || src1->ne[3] != 1)) {
