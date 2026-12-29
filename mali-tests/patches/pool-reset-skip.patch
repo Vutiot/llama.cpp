@@ -1,0 +1,16 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 4dff192..637cdb1 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1232,6 +1232,11 @@ static vk::Event ggml_vk_create_event(ggml_backend_vk_context * ctx) {
+ void ggml_vk_command_pool_cleanup(vk_device& device, vk_command_pool& p) {
+     VK_LOG_DEBUG("ggml_vk_command_pool_cleanup()");
+ 
++    // Replayed graphs record nothing here. On Mali, resetting a pool that recorded a large graph is slow even if it is unused since.
++    if (p.buffers_in_use() == 0) {
++        return;
++    }
++
+     // Requires command buffers to be done
+     device->device.resetCommandPool(p.pool);
+     // Don't clear the command buffers and mark them as not in use.

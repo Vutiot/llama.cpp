@@ -1,0 +1,22 @@
+Device: Pixel 8 Pro, Mali-G715, Android 17, driver v1.r54p3, Vulkan 1.4.343.
+Builds: fd36a77cf (master) and the same with mmv-rows-vector-mali.patch (patch). No GGML_VK_* variable.
+Round 1 master then patch, round 2 reversed, a third build measured in between (not shown). At most 36.4 C before each run.
+
+ggml_vulkan: 0 = Mali-G715 (Mali-G715) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | fp8: 0 | fp4: 0 | warp size: 16 | shared memory: 32768 | int dot: 1 | matrix cores: KHR_coopmat
+ggml_vulkan: codegen: on (shaderc)
+build: fd36a77cf (13735)
+
+llama-bench -m MODEL -ngl 99 -p 0 -n 128 -r 3
+tg128 t/s                                      | master r1     | master r2     | patch r1      | patch r2
+qwen3 0.6B Q8_0, 761.80 MiB, 751.63 M          | 23.47 +- 0.08 | 23.41 +- 0.03 | 32.93 +- 0.08 | 33.13 +- 0.36
+qwen3 0.6B Q4_0, 403.42 MiB, 751.63 M          | 39.77 +- 0.10 | 39.58 +- 0.37 | 47.09 +- 0.22 | 45.77 +- 1.72
+qwen3 0.6B Q4_K - Medium, 456.11 MiB, 751.63 M | 34.65 +- 0.09 | 34.73 +- 0.29 | 34.53 +- 0.06 | 34.55 +- 0.08
+
+llama-bench -m MODEL -ngl 99 -p 512 -n 0 -r 3
+pp512 t/s                                      | master        | patch
+qwen3 0.6B Q8_0                                | 35.51 +- 0.08 | 35.37 +- 0.04
+qwen3 0.6B Q4_0                                | 35.36 +- 0.05 | 35.46 +- 0.05
+qwen3 0.6B Q4_K - Medium                       | 35.26 +- 0.06 | 35.21 +- 0.04
+
+test-backend-ops test -o MUL_MAT -b Vulkan0 -p "type_a=(q8_0|q4_0),"
+OK 276, FAIL 0, not supported 107 (72 with type_b=f16). 35 of the OK cases have n=1.
