@@ -322,6 +322,10 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         const bool mmq_iq = tname == "iq2_s" || tname == "iq2_xs" || tname == "iq2_xxs" || tname == "iq1_s" || tname == "iq1_m";
         if (!f16acc && !coopmat && !coopmat2 && !dot2 && (is_legacy_quant(tname) || is_k_quant(tname) || tname == "mxfp4" || tname == "iq3_s" || tname == "iq4_nl" || tname == "iq4_xs" || mmq_iq)) {
             string_to_spv_dst(shader_name + "_" + tname + "_q8_1", "mul_mmq.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"},}));
+            // LOCAL TEST ONLY: software stand-in for the direct cooperative matrix shader below
+            if (fp16 && shader_name == "matmul" && (tname == "q4_0" || tname == "q8_0" || tname == "q4_k")) {
+                string_to_spv_dst(shader_name + "_emu_" + tname + "_q8_1", "mul_mmq_cm1_direct.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"EMULATE", "1"}}));
+            }
             // LOCAL TEST ONLY: ivec4 shared memory
             if (shader_name == "matmul" && (tname == "q4_0" || tname == "q8_0" || tname == "q4_k")) {
                 string_to_spv_dst(shader_name + "_vec_" + tname + "_q8_1", "mul_mmq.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"MMQ_VEC", "1"}}));
@@ -331,6 +335,10 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         if (!f16acc && coopmat && (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "q8_0" || tname == "iq4_nl" || tname == "iq4_xs" || tname == "mxfp4"
                      || tname == "q3_k" || tname == "q4_k" || tname == "q5_k" || tname == "q6_k" || tname == "nvfp4")) {
             string_to_spv_dst(shader_name + "_" + tname + "_q8_1", "mul_mmq_cm1.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}));
+            // LOCAL TEST ONLY: without shared memory
+            if (shader_name == "matmul" && (tname == "q4_0" || tname == "q8_0" || tname == "q4_k")) {
+                string_to_spv_dst(shader_name + "_direct_" + tname + "_q8_1", "mul_mmq_cm1_direct.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}}));
+            }
         }
 
         if (is_lut_quant(tname)) {
