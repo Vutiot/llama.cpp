@@ -1937,7 +1937,7 @@ static bool ggml_vk_test_cm1_auto() {
 static uint32_t ggml_vk_test_cm1_switch(ggml_type type) {
     // GGML_VK_CM1_SWITCH=a,b,c for Q6_K, Q8_0 and Q4_0/Q4_K
     static const std::array<uint32_t, 3> sw = [] {
-        std::array<uint32_t, 3> v = { 96, 96, 96 };
+        std::array<uint32_t, 3> v = { 112, 112, 112 };
         if (const char * e = getenv("GGML_VK_CM1_SWITCH")) {
             if (sscanf(e, "%u,%u,%u", &v[0], &v[1], &v[2]) != 3 || !v[0] || !v[1] || !v[2]) {
                 GGML_ABORT("GGML_VK_CM1_SWITCH: bad value %s", e);
@@ -9093,15 +9093,31 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     if (dst->type == GGML_TYPE_BF16) {
         scale_info = ggml_vk_matmul_scale_info(ctx, dst, dst->src[2]);
     }
-    ggml_vk_matmul(
-        ctx, subctx, pipeline,
-        { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
-        { d_D, d_buf_offset, d_sz }, { ctx->prealloc_split_k, 0, split_k_size },
-        ne01, ne11, ne10,
-        quantize_y_fp8 ? src0->nb[1] / fp8_a_index_size : ne10, stride_y, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
-        split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
-        b_col_bytes, (uint64_t)dst->nb[1], dst->type, scale_info, fp8
-    );  // NOLINT
+    const auto matmul_n = [&](vk_pipeline & pl, uint64_t n_first, uint64_t n_count) {
+        const uint64_t b_off = n_first * b_col_bytes;
+        const uint64_t d_off = n_first * dst->nb[1];
+        ggml_vk_matmul(
+            ctx, subctx, pl,
+            { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset + b_off, y_range - b_off },
+            { d_D, d_buf_offset + d_off, d_sz - d_off }, { ctx->prealloc_split_k, 0, split_k_size },
+            ne01, n_count, ne10,
+            quantize_y_fp8 ? src0->nb[1] / fp8_a_index_size : ne10, stride_y, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
+            split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n - n_first,
+            b_col_bytes, (uint64_t)dst->nb[1], dst->type, scale_info, fp8
+        );  // NOLINT
+    };
+    // LOCAL TEST ONLY: with GGML_VK_CM1_AUTO, full large tiles first, then the remainder with the direct cooperative matrix tile.
+    // GGML_VK_CM1_NOSPLIT=1 turns this off.
+    static const bool no_split_n = ggml_vk_test_env("GGML_VK_CM1_NOSPLIT", 0) != 0;
+    const uint32_t switch_n = mmp_map->front().switch_n;
+    vk_pipeline small_pipeline = mmp_map->front().unaligned;
+    const uint64_t rest_n = switch_n != 0 && !no_split_n && ne11 > switch_n ? ne11 % pipeline->wg_denoms[1] : 0;
+    if (rest_n != 0 && rest_n <= switch_n && ne11 > rest_n && split_k == 1 && stream_k_groups == 0 && !needs_64b_indexing) {
+        matmul_n(pipeline, 0, ne11 - rest_n);
+        matmul_n(small_pipeline, ne11 - rest_n, rest_n);
+    } else {
+        matmul_n(pipeline, 0, ne11);
+    }
 
     // Apply the scales after combining the partial sums.
     if (quantize_y_fp8 && (split_k > 1 || stream_k_groups != 0)) {

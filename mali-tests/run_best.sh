@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# usage: sh run_best.sh list|pp|gen|depth|log, or all, detached: setsid nohup sh run_best.sh all > chain_best.txt 2>&1 < /dev/null &
+# usage: sh run_best.sh list|split|pp|gen|depth|log, or all, detached: setsid nohup sh run_best.sh all > chain_best.txt 2>&1 < /dev/null &
 # The best settings found so far, prompt and answer together, against upstream without cooperative matrices ("off").
 # Finished steps are skipped on a restart. Do not run next to another run_*.sh.
 MIN_KB=3500000
@@ -55,6 +55,11 @@ list) for q in q8_0 q4_K q6_K q4_0; do s_ b_list_$q $(W best $q) env -u PIXEL_SH
 pp) for r in 1 2; do for f in Q4_K_M Q8_0 Q4_0; do for v in off best; do
     s_ b_pp_${f}_${v}_$r $(W $v $f) ./cm/llama-bench -m $Q3-$f.gguf $L -p 1,2,4,8,9,12,16,24,32,48,64,96,128,256,512,1024,2048 -n 0
   done; done; done;;
+split) # full large tiles plus a direct remainder, against rounding up to the next large tile
+  for r in 1 2; do for f in Q4_K_M Q8_0; do for v in best nosplit; do
+    x=GGML_VK_CM1_NOSPLIT=0; [ $v = nosplit ] && x=GGML_VK_CM1_NOSPLIT=1
+    s_ b_split_${f}_${v}_$r $x $(W best $f) ./cm/llama-bench -m $Q3-$f.gguf $L -p 112,120,128,136,144,160,192,256,300,400,500,600 -n 0
+  done; done; done;;
 gen) for r in 1 2; do for f in Q4_K_M Q8_0 Q4_0; do for v in off best; do
     s_ b_gen_${f}_${v}_$r $(W $v $f) ./cm/llama-bench -m $Q3-$f.gguf $L -p 0 -n 128
   done; done; done;;
@@ -64,5 +69,5 @@ depth) for f in Q4_K_M Q8_0; do for v in off best; do
 log) for f in Q4_K_M Q8_0; do for v in off best; do for a in "-p 16 -n 0" "-p 512 -n 0" "-p 0 -n 32"; do
     s_ b_log_${f}_${v}_$(echo $a | tr -d ' -') GGML_VK_PERF_LOGGER=1 $(W $v $f) ./cm/llama-bench -m $Q3-$f.gguf -ngl 99 -r 1 --no-warmup $a
   done; done; done;;
-all) for p in list pp gen log depth; do echo "#### $p"; sh ./run_best.sh $p || exit 1; done; echo "#### END";;
+all) for p in list split pp gen log depth; do echo "#### $p"; sh ./run_best.sh $p || exit 1; done; echo "#### END";;
 esac
