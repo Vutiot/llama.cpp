@@ -1,14 +1,75 @@
 #version 450
 
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
+// LOCAL TEST ONLY: 1 = sum the activations once for the min term, 2 = the same with 16-bit float dot products
+layout (constant_id = 4) const uint Q4K_MODE = 0;
+
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
+void calc_superblock_sum(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
+    const uint y1_idx = i * QUANT_K + y_offset;
+    const uint y2_idx = y1_idx + 128;
+
+    vec4 by[NUM_COLS * 4];
+    vec4 bsum[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint o = j*p.batch_stride_b + b_offset;
+        by[j*4    ] = load_b_vec4((o + y1_idx) / 4    );
+        by[j*4 + 1] = load_b_vec4((o + y1_idx) / 4 + 8);
+        by[j*4 + 2] = load_b_vec4((o + y2_idx) / 4    );
+        by[j*4 + 3] = load_b_vec4((o + y2_idx) / 4 + 8);
+        bsum[j] = vec4(dot(by[j*4], vec4(1)), dot(by[j*4 + 1], vec4(1)), dot(by[j*4 + 2], vec4(1)), dot(by[j*4 + 3], vec4(1)));
+    }
+
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib0 = a_offset + (first_row + n*row_stride)*num_blocks_per_row + i;
+        const vec2 dm = vec2(data_a[ib0].dm);
+
+        const uint32_t scale0_u32 = data_a_packed16[ib0].scales[v_im    ];
+        const uint32_t scale4_u32 = data_a_packed16[ib0].scales[v_im + 2];
+        const uint32_t scale8_u32 = data_a_packed16[ib0].scales[v_im + 4];
+
+        const uint32_t scale_0_4_l = (scale4_u32 << 16) | scale0_u32;
+        const uint32_t scale_0_4_h = (scale_0_4_l & 0xC0C0C0C0) >> 2;
+        const vec4 sc_l = vec4(unpack8(scale_0_4_l & 0x3F3F3F3F)); // sc0..3
+        const vec4 sc_h = vec4(unpack8((((scale8_u32 << 12) | scale8_u32) & 0x0F0F0F0F) | scale_0_4_h)); // sc4..7
+
+        const uint32_t qs0  = data_a_packed32[ib0].qs[q_offset / 4];
+        const uint32_t qs64 = data_a_packed32[ib0].qs[q_offset / 4 + 16];
+        const u8vec4 q0 = unpack8( qs0        & 0x0F0F0F0F);
+        const u8vec4 q1 = unpack8((qs0  >> 4) & 0x0F0F0F0F);
+        const u8vec4 q2 = unpack8( qs64       & 0x0F0F0F0F);
+        const u8vec4 q3 = unpack8((qs64 >> 4) & 0x0F0F0F0F);
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            vec4 s;
+            if (Q4K_MODE == 2) {
+                s = vec4(dot(f16vec4(by[j*4    ]), f16vec4(q0)), dot(f16vec4(by[j*4 + 1]), f16vec4(q1)),
+                         dot(f16vec4(by[j*4 + 2]), f16vec4(q2)), dot(f16vec4(by[j*4 + 3]), f16vec4(q3)));
+            } else {
+                s = vec4(dot(by[j*4    ], vec4(q0)), dot(by[j*4 + 1], vec4(q1)),
+                         dot(by[j*4 + 2], vec4(q2)), dot(by[j*4 + 3], vec4(q3)));
+            }
+            const float sum  = dot(s,       vec4(sc_l.xy, sc_h.xy));
+            const float smin = dot(bsum[j], vec4(sc_l.zw, sc_h.zw));
+            temp[j][n] += FLOAT_TYPE(dm.x * sum - dm.y * smin);
+        }
+    }
+}
+
 void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
+    if (Q4K_MODE != 0) {
+        calc_superblock_sum(a_offset, b_offset, v_im, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows, row_stride);
+        return;
+    }
     const uint y1_idx = i * QUANT_K + y_offset;
     const uint y2_idx = y1_idx + 128;
 

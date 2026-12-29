@@ -1009,6 +1009,30 @@ void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
     }
 }
 
+void block_b_direct(const uint ib, const bool is_in_bounds) {
+    ivec4 v0 = ivec4(0), v1 = ivec4(0);
+    cache_b.ds = FLOAT_TYPEV2(0.0f);
+    if (is_in_bounds) {
+        cache_b.ds = FLOAT_TYPEV2(data_b[ib / 4].ds[ib % 4]);
+        v0 = data_b[ib / 4].qs[(ib % 4) * 2];
+        v1 = data_b[ib / 4].qs[(ib % 4) * 2 + 1];
+    }
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        cache_b.qs[i]     = v0[i];
+        cache_b.qs[i + 4] = v1[i];
+    }
+#ifdef MMQ_B_SUMS
+    if (MMQ_SUDOT) {
+        cache_b_qsum[0] = 0;
+        cache_b_qsum[1] = 0;
+        [[unroll]] for (uint i = 0; i < 4; i++) {
+            cache_b_qsum[0] += dotPacked4x8EXT(v0[i], 0x01010101u);
+            cache_b_qsum[1] += dotPacked4x8EXT(v1[i], 0x01010101u);
+        }
+    }
+#endif
+}
+
 void block_b_to_registers(const uint ib) {
     cache_b.ds = buf_b[ib].ds;
     [[unroll]] for (uint iqs = 0; iqs < BK / 4; iqs++) {

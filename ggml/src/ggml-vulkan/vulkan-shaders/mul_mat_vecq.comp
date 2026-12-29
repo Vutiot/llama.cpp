@@ -1,6 +1,11 @@
 #version 450
 
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#if defined(DATA_A_Q8_0)
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_scalar_block_layout : require
+#endif
 #extension GL_EXT_integer_dot_product : require
 
 #define MMQ
@@ -12,7 +17,9 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-#if defined(DATA_A_Q2_0) || defined(DATA_A_QUANT_K)
+#if defined(DATA_A_Q8_0)
+#define K_PER_ITER 32 // LOCAL TEST ONLY: was 8
+#elif defined(DATA_A_Q2_0) || defined(DATA_A_QUANT_K)
 #define K_PER_ITER 16
 #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
 #define K_PER_ITER 8
@@ -38,6 +45,11 @@ uint a_offset, b_offset, d_offset;
 int32_t cache_b_qs[K_PER_ITER / 4];
 vec2 cache_b_ds;
 
+#if defined(DATA_A_Q8_0)
+layout (constant_id = 4) const uint MVQ_VL = 0;
+struct block_vl { float16_t d; u16vec4 qs[4]; };
+layout (scalar, binding = 0) readonly buffer A_VL {block_vl data_a_vl[];};
+#endif
 #include "mul_mat_vecq_funcs.glsl"
 
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {

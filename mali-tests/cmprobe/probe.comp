@@ -1,0 +1,70 @@
+#version 460
+// What does the driver put in each invocation's part of an int8 cooperative matrix?
+// Memory holds a known byte pattern, so each value printed names the byte that was read.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#ifndef NOCM
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#endif
+layout(local_size_x = 16) in;
+layout(constant_id = 0) const uint MODE = 0;
+layout(binding = 0) readonly buffer I0 { uint in32[256]; };
+layout(binding = 0) readonly buffer I1 { int8_t in8[1024]; };
+layout(binding = 1) readonly buffer J0 { uint id32[64]; };      // 16x16 identity, bytes
+layout(binding = 1) readonly buffer J1 { int8_t id8[256]; };
+layout(binding = 2) buffer O { int outv[512]; };
+shared uint s32[256];
+shared uvec4 s128[64];
+shared uint sid32[64];
+#ifndef NOCM
+#define RM gl_CooperativeMatrixLayoutRowMajor
+#define CM gl_CooperativeMatrixLayoutColumnMajor
+#define MA coopmat<int8_t, gl_ScopeSubgroup, 4, 16, gl_MatrixUseA>
+#define MB coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<int, gl_ScopeSubgroup, 4, 16, gl_MatrixUseAccumulator>
+#define DUMP(m) for (uint e = 0; e < m.length() && e < 16; e++) outv[id * 16 + e] = int(m[e]); outv[256 + id] = int(m.length());
+#endif
+void main() {
+    const uint id = gl_SubgroupInvocationID;
+    for (uint i = gl_LocalInvocationIndex; i < 256; i += 16) {
+        s32[i] = in32[i];
+    }
+    for (uint i = gl_LocalInvocationIndex; i < 64; i += 16) {
+        s128[i] = uvec4(in32[i*4], in32[i*4 + 1], in32[i*4 + 2], in32[i*4 + 3]);
+        sid32[i] = id32[i];
+    }
+    barrier();
+#ifdef NOCM
+    outv[id * 16] = int(s32[id]); outv[id * 16 + 1] = int(in8[id]); outv[256 + id] = 2;
+#else
+    if (MODE <= 6) {
+        MA a = MA(int8_t(0));
+        if (MODE == 0) coopMatLoad(a, s32,  0, 4, RM);
+        if (MODE == 1) coopMatLoad(a, in32, 0, 4, RM);
+        if (MODE == 2) coopMatLoad(a, in8,  0, 16, RM);
+        if (MODE == 3) coopMatLoad(a, s128, 0, 1, RM);
+        if (MODE == 4) coopMatLoad(a, s32,  0, 8, RM);
+        if (MODE == 5) coopMatLoad(a, s32,  0, 20, RM);
+        if (MODE == 6) coopMatLoad(a, in32, 0, 8, RM);
+        DUMP(a)
+    } else if (MODE <= 12) {
+        MB b = MB(int8_t(0));
+        if (MODE == 7)  coopMatLoad(b, s32,  0, 4, CM);
+        if (MODE == 8)  coopMatLoad(b, s128, 0, 1, CM);
+        if (MODE == 9)  coopMatLoad(b, s128, 0, 2, CM);
+        if (MODE == 10) coopMatLoad(b, in8,  0, 16, CM);
+        if (MODE == 11) coopMatLoad(b, in32, 0, 4, CM);
+        if (MODE == 12) coopMatLoad(b, in32, 0, 4, RM);
+        DUMP(b)
+    } else {
+        MC c = MC(0);
+        if (MODE == 13) { c = coopMatMulAdd(MA(int8_t(1)), MB(int8_t(1)), MC(0)); }
+        if (MODE == 14) { MA a; MB b; coopMatLoad(a, s32, 0, 4, RM);  coopMatLoad(b, sid32, 0, 4, CM); c = coopMatMulAdd(a, b, MC(0)); }
+        if (MODE == 15) { MA a; MB b; coopMatLoad(a, in8, 0, 16, RM); coopMatLoad(b, id8, 0, 16, CM);  c = coopMatMulAdd(a, b, MC(0)); }
+        if (MODE == 16) { MA a; MB b; coopMatLoad(a, in32, 0, 4, RM); coopMatLoad(b, id32, 0, 4, CM);  c = coopMatMulAdd(a, b, MC(0)); }
+        DUMP(c)
+    }
+#endif
+}

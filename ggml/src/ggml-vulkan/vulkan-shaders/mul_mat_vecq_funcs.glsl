@@ -806,5 +806,21 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 // Non-hoisted path (legacy 4/8-bit types and Q2_K): reproduce the base per-column
 // load+dot without an indexed a_tile array.
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
+#if defined(DATA_A_Q8_0)
+    int32_t q_sum = 0;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        int32_t x, y;
+        if (MVQ_VL != 0) {
+            const u16vec4 v = data_a_vl[ib_a].qs[i];
+            x = int32_t(pack32(v.xy));
+            y = int32_t(pack32(v.zw));
+        } else {
+            x = repack(ib_a, i*2);
+            y = repack(ib_a, i*2 + 1);
+        }
+        q_sum += dotPacked4x8EXT(x, cache_b_qs[i*2]) + dotPacked4x8EXT(y, cache_b_qs[i*2 + 1]);
+    }
+    return mul_q8_1(q_sum, get_dm(ib_a), cache_b_ds, 1);
+#endif
     return dot_a_tile(load_a_tile(ib_a, iqs));
 }

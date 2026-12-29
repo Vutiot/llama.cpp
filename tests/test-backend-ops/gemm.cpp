@@ -991,7 +991,24 @@ static const ggml_type other_types[] = {
 #pragma optimize("", off)
 #endif
 
+static bool add_pixel_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    if (!getenv("PIXEL_SHAPES")) {
+        return false;
+    }
+    for (ggml_type t : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (auto mk : std::vector<std::array<int64_t, 2>>{ { 1536, 6144 }, { 6144, 1536 }, { 2048, 1536 }, { 256, 1536 } }) {
+            for (int n : {1, 8, 9, 13, 16, 32, 64, 128, 256, 512}) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk[0], n, mk[1], {1, 1}, {1, 1}));
+            }
+        }
+    }
+    return true;
+}
+
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    if (add_pixel_cases(test_cases)) {
+        return;
+    }
     // tiny inner dimension, e.g. NemoChonk hyper-connection read [3,1], mix [3,3], write [1,3]
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         for (int64_t k : {1, 2, 3, 5, 8}) {
@@ -2157,6 +2174,9 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 #endif
 
 void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    if (add_pixel_cases(test_cases)) {
+        return;
+    }
     // NemoChonk hyper-connection shapes: n = n_embd (3072) x n_tokens (1 = decode, 512 = one prefill ubatch)
     for (int64_t n : {3072, 3072*512}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 1, n, 3, {1, 1}, {1, 1})); // read
