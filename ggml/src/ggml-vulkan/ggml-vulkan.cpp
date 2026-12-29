@@ -2538,16 +2538,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                              device->subgroup_size_control && device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16 &&
                              device->properties.limits.maxComputeWorkGroupInvocations >= 1024 && device->properties.limits.maxComputeWorkGroupSize[0] >= 1024 &&
                              device->max_workgroup_subgroups >= 64;
-    // LOCAL TEST ONLY: GGML_VK_MALI_CM1_INT=1..3 uses int8 coopmat for quants on Mali, the value is the element order
+    // LOCAL TEST ONLY: GGML_VK_MALI_CM1_INT=1..4 uses int8 coopmat for quants on Mali, the value is the element order
     const char * mali_int_env = getenv("GGML_VK_MALI_CM1_INT");
     const int  mali_int_mode  = mali_int_env ? atoi(mali_int_env) : 0;
-    const bool mali_cm1_int   = device->vendor_id == VK_VENDOR_ID_ARM && mali_int_mode >= 1 && mali_int_mode <= 3 &&
+    const bool mali_cm1_int   = device->vendor_id == VK_VENDOR_ID_ARM && mali_int_mode >= 1 && mali_int_mode <= 4 &&
                                 device->coopmat_support && device->coopmat_int_support && device->subgroup_size == 16 &&
                                 device->coopmat_int_m == 4 && device->coopmat_int_n == 16 && device->coopmat_int_k == 16;
     if (mali_int_mode && !mali_cm1_int) {
         GGML_ABORT("GGML_VK_MALI_CM1_INT: not supported here, int8 shape %ux%ux%u, subgroup size %u", device->coopmat_int_m, device->coopmat_int_n, device->coopmat_int_k, device->subgroup_size);
     }
-    const uint32_t cm1_arch = mali_cm1_int ? 100u + mali_int_mode : (uint32_t)device->architecture;
+    const uint32_t cm1_arch = mali_cm1_int ? (ggml_vk_test_env("GGML_VK_CM1_STRIDE", 0) ? 200u : 100u) + mali_int_mode : (uint32_t)device->architecture;
     const uint32_t cm1_sg = cm1_use_wave32 ? 32 : cm1_int_xe2 ? 16 : device->subgroup_size;
     // wave32 magic bias: faster on RDNA3 with the AMD proprietary driver, slower with RADV and on RDNA4
     const uint32_t cm1_magic_bias = (cm1_sg != 32 && !cm1_int_xe2) ||
