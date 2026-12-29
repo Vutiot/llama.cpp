@@ -1576,7 +1576,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     // LOCAL TEST ONLY: Qwen3-0.6B shapes, full and partial row tiles
     for (int kv : {256, 512, 1024, 1100, 2048}) {
-        for (int nb : {9, 16, 40, 128, 250}) {
+        for (int nb : {1, 3, 9, 16, 40, 128, 250}) {
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         }
     }
@@ -2202,6 +2202,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
 void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // LOCAL TEST ONLY: Qwen3-0.6B prompt and answer shapes
+    for (int64_t kv : {512, 2048}) {
+        for (int64_t hs : {64, 256}) {
+            for (int64_t nb : {1, 512}) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+            }
+        }
+    }
     for (int64_t kv : {512, 1024, 2048}) {
         for (int64_t nb : {1, 16, 512}) {
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

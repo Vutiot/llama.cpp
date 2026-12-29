@@ -1448,21 +1448,25 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         }
     }
 
-    // LOCAL TEST ONLY: GGML_VK_FA=block_rows,block_cols,row_split,d_split,subgroups,staging,q_in_regs for 8 rows or more.
+    // LOCAL TEST ONLY: GGML_VK_FA=block_rows,block_cols,row_split,d_split,subgroups,staging,q_in_regs for 8 rows or more,
+    // GGML_VK_FA1 = the same for 1 to 7 rows (answers; the rows are the query heads that share a KV head).
     // With a row split, one subgroup owns block_rows / row_split rows, and subgroups is ignored.
-    static const std::vector<uint32_t> fa_test = [] {
+    auto const parse_fa = [](const char * name) {
         std::vector<uint32_t> v;
-        if (const char * e = getenv("GGML_VK_FA")) {
+        if (const char * e = getenv(name)) {
             std::stringstream ss(e);
             for (std::string t; std::getline(ss, t, ',');) {
                 v.push_back((uint32_t) std::stoul(t));
             }
             GGML_ASSERT(v.size() == 7 && v[0] % v[2] == 0);
-            fprintf(stderr, "GGML_VK_FA = %s\n", e);
+            fprintf(stderr, "%s = %s\n", name, e);
         }
         return v;
-    }();
-    if (!fa_test.empty() && n_rows >= 8 && !result.disable_subgroups) {
+    };
+    static const std::vector<uint32_t> fa_test_n = parse_fa("GGML_VK_FA");
+    static const std::vector<uint32_t> fa_test_1 = parse_fa("GGML_VK_FA1");
+    const std::vector<uint32_t> & fa_test = n_rows >= 8 ? fa_test_n : fa_test_1;
+    if (!fa_test.empty() && (n_rows >= 8 || n_rows <= fa_test[0]) && !result.disable_subgroups) {
         vk_fa_tuning_params t = result;
         t.block_rows     = fa_test[0];
         t.block_cols     = fa_test[1];
