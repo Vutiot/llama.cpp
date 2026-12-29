@@ -1921,6 +1921,12 @@ static bool ggml_vk_test_b_direct() {
     return v;
 }
 
+// needs GGML_VK_MMQ_VEC=1
+static bool ggml_vk_test_a_direct() {
+    static const bool v = ggml_vk_test_env("GGML_VK_A_DIRECT", 0) != 0 && ggml_vk_test_env("GGML_VK_MMQ_VEC", 0) != 0;
+    return v;
+}
+
 static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
     if (device->coopmat2 && !device->disable_narrow_mul_mat) {
         return 4;
@@ -3363,6 +3369,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     spec.push_back(n_first || force_n_first ? 1u : 0u);
                     spec.push_back(ggml_vk_test_bk_step());
                     spec.push_back(ggml_vk_test_b_direct() ? 1u : 0u);
+                    spec.push_back(ggml_vk_test_a_direct() ? 1u : 0u);
                 }
                 return spec;
             };

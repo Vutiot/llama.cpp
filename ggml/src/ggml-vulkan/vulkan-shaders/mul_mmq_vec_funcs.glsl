@@ -16,8 +16,8 @@
 #define MMQ_DM_TYPE FLOAT_TYPE
 #endif
 
-shared ivec4 buf_a_qs[BM * BK_STEP * MMQ_A_VECS];
-shared MMQ_DM_TYPE buf_a_dm[BM * BK_STEP];
+shared ivec4 buf_a_qs[A_DIRECT ? 1 : BM * BK_STEP * MMQ_A_VECS];
+shared MMQ_DM_TYPE buf_a_dm[A_DIRECT ? 1 : BM * BK_STEP];
 shared ivec4 buf_b_qs[B_DIRECT ? 1 : BN * BK_STEP * 2];
 shared FLOAT_TYPEV2 buf_b_ds[B_DIRECT ? 1 : BN * BK_STEP];
 
@@ -27,9 +27,9 @@ ivec4 cache_b_qs[2];
 FLOAT_TYPEV2 cache_b_ds;
 
 // iqs: which group of 16 bytes
-void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
-    ivec4 q = ivec4(0);
-    MMQ_DM_TYPE dm = MMQ_DM_TYPE(0.0f);
+void block_a_load(const uint ib, const uint iqs, const bool is_in_bounds, out ivec4 q, out MMQ_DM_TYPE dm) {
+    q = ivec4(0);
+    dm = MMQ_DM_TYPE(0.0f);
     if (is_in_bounds) {
 #if defined(DATA_A_Q4_K)
         const uint ib_k = ib / 8;
@@ -63,10 +63,28 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
         }
 #endif
     }
+}
+
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+    ivec4 q;
+    MMQ_DM_TYPE dm;
+    block_a_load(ib, iqs, is_in_bounds, q, dm);
     buf_a_qs[buf_ib * MMQ_A_VECS + iqs] = q;
     if (iqs == 0) {
         buf_a_dm[buf_ib] = dm;
     }
+}
+
+void block_a_direct(const uint reg_ib, const uint ib, const bool is_in_bounds) {
+    ivec4 q;
+    MMQ_DM_TYPE dm;
+    block_a_load(ib, 0, is_in_bounds, q, dm);
+    cache_a_dm[reg_ib] = dm;
+    cache_a_qs[reg_ib * MMQ_A_VECS] = q;
+#if MMQ_A_VECS == 2
+    block_a_load(ib, 1, is_in_bounds, q, dm);
+    cache_a_qs[reg_ib * MMQ_A_VECS + 1] = q;
+#endif
 }
 
 void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
