@@ -1935,7 +1935,18 @@ static bool ggml_vk_test_cm1_auto() {
 
 // most columns for the direct cooperative matrix tile, the integer dot product tile takes more
 static uint32_t ggml_vk_test_cm1_switch(ggml_type type) {
-    return type == GGML_TYPE_Q6_K ? 32 : type == GGML_TYPE_Q8_0 ? 48 : 64;
+    // GGML_VK_CM1_SWITCH=a,b,c for Q6_K, Q8_0 and Q4_0/Q4_K
+    static const std::array<uint32_t, 3> sw = [] {
+        std::array<uint32_t, 3> v = { 96, 96, 96 };
+        if (const char * e = getenv("GGML_VK_CM1_SWITCH")) {
+            if (sscanf(e, "%u,%u,%u", &v[0], &v[1], &v[2]) != 3 || !v[0] || !v[1] || !v[2]) {
+                GGML_ABORT("GGML_VK_CM1_SWITCH: bad value %s", e);
+            }
+        }
+        fprintf(stderr, "GGML_VK_CM1_SWITCH = %u,%u,%u\n", v[0], v[1], v[2]);
+        return v;
+    }();
+    return type == GGML_TYPE_Q6_K ? sw[0] : type == GGML_TYPE_Q8_0 ? sw[1] : sw[2];
 }
 
 // most columns for the matrix-vector shader, 0 = unchanged
