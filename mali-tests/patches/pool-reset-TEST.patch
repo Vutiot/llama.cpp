@@ -1,0 +1,36 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 4dff192..aafaff5 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1232,8 +1232,30 @@ static vk::Event ggml_vk_create_event(ggml_backend_vk_context * ctx) {
+ void ggml_vk_command_pool_cleanup(vk_device& device, vk_command_pool& p) {
+     VK_LOG_DEBUG("ggml_vk_command_pool_cleanup()");
+ 
++    // TEST ONLY. GGML_VK_POOL: 0 = master, 1 = skip when unused, 2 = reset every 10 buffers,
++    // 3 = 1 + release resources after a graph with many buffers, 4 = 1 + recreate the pool after such a graph, 5 = 3 + 2
++    static const int mode = getenv("GGML_VK_POOL") ? atoi(getenv("GGML_VK_POOL")) : 0;
++    static const uint32_t many = getenv("GGML_VK_POOL_MANY") ? atoi(getenv("GGML_VK_POOL_MANY")) : 8;
++    const uint32_t used = p.buffers_in_use();
++    static const bool log = getenv("GGML_VK_POOL_LOG") != nullptr;
++    if (log) {
++        fprintf(stderr, "pool %p used %u of %zu\n", (void *) &p, used, p.cmd_buffers.size());
++    }
++    if (mode >= 1 && used == 0) {
++        return;
++    }
++    if ((mode == 2 || mode == 5) && used < 10) {
++        return;
++    }
++    if (mode == 4 && used >= many) {
++        vk_queue * q = p.q;
++        p.destroy(device->device);
++        p.init(device, q);
++        return;
++    }
++
+     // Requires command buffers to be done
+-    device->device.resetCommandPool(p.pool);
++    device->device.resetCommandPool(p.pool, (mode == 3 || mode == 5) && used >= many ? vk::CommandPoolResetFlagBits::eReleaseResources : vk::CommandPoolResetFlags());
+     // Don't clear the command buffers and mark them as not in use.
+     // This allows us to reuse them
+     for (auto& cmd_buffer : p.cmd_buffers) {
