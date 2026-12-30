@@ -306,6 +306,10 @@ void * ggml_vk_host_malloc(size_t size) {
     }
 
     vk_device dev0 = ggml_vk_get_device(0);
+    if (dev0->cached_noncoherent_reads) {
+        // the CPU reads outputs such as the logits from this memory: use normal memory instead of an uncached pinned buffer
+        return nullptr;
+    }
     vk_buffer buf;
     try {
         buf = ggml_vk_create_buffer(dev0, size,
@@ -408,6 +412,38 @@ void ggml_vk_ensure_sync_staging_buffer(ggml_backend_vk_context * ctx, size_t si
     }
 }
 
+static void ggml_vk_ensure_read_staging(vk_device& device, vk_buffer& staging, size_t size) {
+    if (staging == nullptr || staging->size < size) {
+        ggml_vk_destroy_buffer(staging);
+        staging = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached});
+    }
+}
+
+vk_buffer& ggml_vk_read_staging_buffer(vk_device& device, size_t size) {
+    if (!device->cached_noncoherent_reads) {
+        ggml_vk_ensure_sync_staging_buffer(device, size);
+        return device->sync_staging;
+    }
+    ggml_vk_ensure_read_staging(device, device->read_staging, size);
+    return device->read_staging;
+}
+
+vk_buffer& ggml_vk_read_staging_buffer(ggml_backend_vk_context * ctx, size_t size) {
+    if (!ctx->device->cached_noncoherent_reads) {
+        ggml_vk_ensure_sync_staging_buffer(ctx, size);
+        return ctx->sync_staging;
+    }
+    ggml_vk_ensure_read_staging(ctx->device, ctx->read_staging, size);
+    return ctx->read_staging;
+}
+
+// Call after the copy to the staging buffer completed and before the CPU reads it
+void ggml_vk_invalidate_read_staging(vk_buffer& buf) {
+    if (buf != nullptr) {
+        buf->device->device.invalidateMappedMemoryRanges({ vk::MappedMemoryRange(buf->device_memory, 0, VK_WHOLE_SIZE) });
+    }
+}
+
 static vk_context ggml_vk_begin_sync_ctx(vk_device & device, vk_command_pool & pool) {
     vk_context subctx = ggml_vk_create_temporary_context(pool);
     ggml_vk_ctx_begin(device, subctx);
@@ -430,6 +466,9 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
     device->device.resetFences({ device->fence });
     ggml_vk_queue_command_pools_cleanup(device);
 
+    if (!subctx->out_memcpys.empty()) {
+        ggml_vk_invalidate_read_staging(device->read_staging);
+    }
     for (auto & cpy : subctx->out_memcpys) {
         memcpy(cpy.dst, cpy.src, cpy.n);
     }
@@ -677,9 +716,7 @@ bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size_t offs
 
     // Fall back to staging buffer
     const size_t staging_size = width * height;
-    ggml_vk_ensure_sync_staging_buffer(src->device, staging_size);
-
-    vk_buffer& staging_buffer = src->device->sync_staging;
+    vk_buffer& staging_buffer = ggml_vk_read_staging_buffer(src->device, staging_size);
 
     std::vector<vk::BufferCopy> staging_slices(1);
     if (width == spitch) {
@@ -1009,13 +1046,13 @@ void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n) {
 
     const size_t staging_size = ggml_vk_staging_size_n(device, pending);
     if (staging_size > 0) {
-        ggml_vk_ensure_sync_staging_buffer(device, staging_size);
+        ggml_vk_read_staging_buffer(device, staging_size);
     }
 
     for (size_t i = 0; i < pending.size();) {
         vk_context subctx = ggml_vk_begin_sync_ctx(device, device->transfer_queue->cmd_pool);
         size_t staging_offset = 0;
-        const size_t recorded = ggml_vk_buffer_read_n_async(subctx, pending.data() + i, pending.size() - i, &device->sync_staging, &staging_offset);
+        const size_t recorded = ggml_vk_buffer_read_n_async(subctx, pending.data() + i, pending.size() - i, device->cached_noncoherent_reads ? &device->read_staging : &device->sync_staging, &staging_offset);
         GGML_ASSERT(recorded > 0);
         ggml_vk_submit_sync(device, subctx);
         i += recorded;

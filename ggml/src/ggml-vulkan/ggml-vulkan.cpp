@@ -6157,6 +6157,21 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         device->min_imported_host_pointer_alignment = external_memory_host_props.minImportedHostPointerAlignment;
 
+        // GGML_VK_CACHED_READS: 0 = upstream, 1 = where cached memory exists but is never coherent (Mali), 2 = always, to test the path
+        {
+            const int mode = getenv("GGML_VK_CACHED_READS") ? atoi(getenv("GGML_VK_CACHED_READS")) : 0;
+            const vk::MemoryPropertyFlags cached = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached;
+            const vk::PhysicalDeviceMemoryProperties mp = device->physical_device.getMemoryProperties();
+            bool has_cached = false, has_coherent = false;
+            for (uint32_t t = 0; t < mp.memoryTypeCount; t++) {
+                if ((mp.memoryTypes[t].propertyFlags & cached) == cached) {
+                    has_cached = true;
+                    has_coherent |= bool(mp.memoryTypes[t].propertyFlags & vk::MemoryPropertyFlagBits::eHostCoherent);
+                }
+            }
+            device->cached_noncoherent_reads = has_cached && (mode == 2 || (mode == 1 && !has_coherent));
+        }
+
         device->max_workgroup_size_log2 = uint32_t(log2f(float(device->properties.limits.maxComputeWorkGroupInvocations)));
 
         std::vector<vk::QueueFamilyProperties> queue_family_props = device->physical_device.getQueueFamilyProperties();
@@ -17464,6 +17479,9 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
 
     if (tensor_idx == subctx->exit_tensor_idx) {
         // Do staging buffer copies
+        if (!subctx->out_memcpys.empty()) {
+            ggml_vk_invalidate_read_staging(ctx->read_staging);
+        }
         for (auto& cpy : subctx->out_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
@@ -17543,6 +17561,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
     ggml_vk_destroy_buffer(ctx->sync_staging);
+    ggml_vk_destroy_buffer(ctx->read_staging);
 
     ctx->prealloc_y_last_pipeline_used = nullptr;
     ctx->prealloc_y_last_tensor_used = nullptr;
@@ -17839,7 +17858,9 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
     size += 32;  // Behave like the CPU buffer type
     void * ptr = ggml_vk_host_malloc(size);
     if (ptr == nullptr) {
-        GGML_LOG_WARN("ggml_vulkan: Failed to allocate pinned memory\n");
+        if (!ggml_vk_get_device(0)->cached_noncoherent_reads) {
+            GGML_LOG_WARN("ggml_vulkan: Failed to allocate pinned memory\n");
+        }
         // fallback to cpu buffer
         return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
     }
@@ -17994,7 +18015,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
 
     if (!ret) {
         const size_t staging_size = size * n_copies;
-        ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
+        vk_buffer& staging = ggml_vk_read_staging_buffer(ctx, staging_size);
         ggml_vk_sync_buffers(nullptr, compute_ctx);
 
         std::vector<vk::BufferCopy> slices(1);
@@ -18011,13 +18032,13 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
             }
         }
 
-        compute_ctx->s->buffer->buf.copyBuffer(buf->buffer, ctx->sync_staging->buffer, slices);
+        compute_ctx->s->buffer->buf.copyBuffer(buf->buffer, staging->buffer, slices);
 
         if (size == stride_data) {
-            deferred_memcpy(data, ctx->sync_staging->ptr, staging_size, &compute_ctx->out_memcpys);
+            deferred_memcpy(data, staging->ptr, staging_size, &compute_ctx->out_memcpys);
         } else {
             for (size_t i = 0; i < n_copies; i++) {
-                deferred_memcpy((uint8_t *)data + i * stride_data, (const uint8_t *)ctx->sync_staging->ptr + i * size, size, &compute_ctx->out_memcpys);
+                deferred_memcpy((uint8_t *)data + i * stride_data, (const uint8_t *)staging->ptr + i * size, size, &compute_ctx->out_memcpys);
             }
         }
         ggml_vk_synchronize(ctx);
@@ -18170,6 +18191,9 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     }
 
     if (do_transfer) {
+        if (!compute_ctx->out_memcpys.empty()) {
+            ggml_vk_invalidate_read_staging(ctx->read_staging);
+        }
         for (auto& cpy : compute_ctx->out_memcpys) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
@@ -21758,6 +21782,7 @@ vk_device_struct::~vk_device_struct() {
     device.destroyFence(fence);
 
     ggml_vk_destroy_buffer(sync_staging);
+    ggml_vk_destroy_buffer(read_staging);
     ggml_vk_destroy_buffer(iq_grid_buf);
 
     if (compute_queue) compute_queue->cmd_pool.destroy(device);

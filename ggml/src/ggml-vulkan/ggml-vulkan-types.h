@@ -1227,6 +1227,9 @@ struct vk_device_struct {
 
     vk::Fence fence;
     vk_buffer sync_staging;
+    // cached but not coherent, only used where no memory type is both
+    vk_buffer read_staging;
+    bool cached_noncoherent_reads {};
 
     vk_buffer iq_grid_buf;
 
@@ -1560,7 +1563,7 @@ struct ggml_backend_vk_context {
     size_t semaphore_idx, event_idx;
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
-    vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
+    vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging, read_staging;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     bool almost_ready_fence_pending {};
