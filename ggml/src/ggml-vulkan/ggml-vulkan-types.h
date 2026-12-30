@@ -1230,6 +1230,9 @@ struct vk_device_struct {
     // cached but not coherent, only used where no memory type is both
     vk_buffer read_staging;
     bool cached_noncoherent_reads {};
+    // GGML_VK_PIPELINE_CACHE=file, test only
+    vk::PipelineCache pipeline_cache;
+    std::atomic<uint32_t> pipeline_cache_new {};
 
     vk_buffer iq_grid_buf;
 

@@ -863,7 +863,8 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
 #endif
 
     try {
-        pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
+        pipeline->pipeline = device->device.createComputePipeline(device->pipeline_cache, compute_pipeline_create_info).value;
+        device->pipeline_cache_new++;
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
         throw;
@@ -5798,6 +5799,25 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 }
 
+static void ggml_vk_pipeline_cache_load(vk_device_struct * device) {
+    const char * path = getenv("GGML_VK_PIPELINE_CACHE");
+    if (path == nullptr) {
+        return;
+    }
+    std::vector<char> data;
+    if (FILE * f = fopen(path, "rb")) {
+        char buf[65536];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            data.insert(data.end(), buf, buf + n);
+        }
+        fclose(f);
+    }
+    // the driver ignores data that does not match its own header
+    device->pipeline_cache = device->device.createPipelineCache({ {}, data.size(), data.data() });
+    fprintf(stderr, "pipeline cache: read %zu bytes\n", data.size());
+}
+
 static bool ggml_vk_external_memory_host_usable(vk::DriverId driver_id) {
     // Disable external_memory_host until https://github.com/KhronosGroup/MoltenVK/pull/2622
     // is available in the Vulkan SDK.
@@ -6963,6 +6983,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         device->fence = device->device.createFence({});
+        ggml_vk_pipeline_cache_load(device.get());
 
         ggml_vk_init_iq_grids(device);
 
@@ -17500,6 +17521,22 @@ static void ggml_vk_graph_retire(ggml_backend_vk_context * ctx, vk_cached_graph 
     graph->warmup_complete = false;
 }
 
+static void ggml_vk_pipeline_cache_save(vk_device & device) {
+    const char * path = getenv("GGML_VK_PIPELINE_CACHE");
+    if (path == nullptr || !device->pipeline_cache || device->pipeline_cache_new.exchange(0) == 0) {
+        return;
+    }
+    const std::vector<uint8_t> data = device->device.getPipelineCacheData(device->pipeline_cache);
+    const std::string tmp = std::string(path) + ".tmp";
+    if (FILE * f = fopen(tmp.c_str(), "wb")) {
+        const bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
+        if (fclose(f) == 0 && ok) {
+            rename(tmp.c_str(), path);
+            fprintf(stderr, "pipeline cache: wrote %zu bytes\n", data.size());
+        }
+    }
+}
+
 void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_graph_cleanup()");
     ctx->prealloc_y_last_pipeline_used = {};
@@ -17544,6 +17581,7 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
 }
 
 void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+    ggml_vk_pipeline_cache_save(ctx->device);
     VK_LOG_DEBUG("ggml_vk_cleanup(" << ctx->name << ")");
     if (ctx->keepalive_thread.joinable()) {
         ctx->keepalive_stop.set_value();
@@ -21780,6 +21818,10 @@ vk_device_struct::~vk_device_struct() {
     VK_LOG_DEBUG("destroy device " << name);
 
     device.destroyFence(fence);
+
+    if (pipeline_cache) {
+        device.destroyPipelineCache(pipeline_cache);
+    }
 
     ggml_vk_destroy_buffer(sync_staging);
     ggml_vk_destroy_buffer(read_staging);
