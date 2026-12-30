@@ -1291,7 +1291,44 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
 
     const auto t_start = std::chrono::steady_clock::now();
     const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
-    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt, epilogue, ep.tensors.size());
+    // GGML_VK_SPIRV_CACHE=dir, test only. The file holds the key, then the SPIR-V. The build time stands for the embedded sources.
+    const char * cache_dir = getenv("GGML_VK_SPIRV_CACHE");
+    std::string cache_key, cache_path;
+    decltype(ggml_vk_compile_variant(0, nullptr, false, epilogue, 0)) result {};
+    if (cache_dir) {
+        cache_key = std::string(__DATE__ " " __TIME__ "\n") + (device->spirv_opt ? "opt\n" : "\n") + std::to_string(ep.tensors.size()) + "\n" + recipe + "\n" + epilogue;
+        uint64_t h = 14695981039346656037ull;
+        for (unsigned char c : cache_key) {
+            h = (h ^ c) * 1099511628211ull;
+        }
+        cache_path = std::string(cache_dir) + "/" + std::to_string(h) + ".spv";
+        if (FILE * f = fopen(cache_path.c_str(), "rb")) {
+            uint64_t n[2] = {};
+            std::string key(cache_key.size(), 0);
+            if (fread(n, sizeof(n), 1, f) == 1 && n[0] == key.size() && n[1] > 0 && n[1] < (1u << 24) &&
+                fread(&key[0], 1, key.size(), f) == key.size() && key == cache_key) {
+                result.spirv.resize(n[1]);
+                if (fread(result.spirv.data(), sizeof(result.spirv[0]), n[1], f) != n[1]) {
+                    result.spirv.clear();
+                }
+            }
+            fclose(f);
+        }
+    }
+    if (result.spirv.empty()) {
+        result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt, epilogue, ep.tensors.size());
+        if (cache_dir && !result.spirv.empty()) {
+            const std::string tmp = cache_path + ".tmp";
+            if (FILE * f = fopen(tmp.c_str(), "wb")) {
+                const uint64_t n[2] = { cache_key.size(), result.spirv.size() };
+                const bool ok = fwrite(n, sizeof(n), 1, f) == 1 && fwrite(cache_key.data(), 1, cache_key.size(), f) == cache_key.size() &&
+                                fwrite(result.spirv.data(), sizeof(result.spirv[0]), result.spirv.size(), f) == result.spirv.size();
+                if (fclose(f) == 0 && ok) {
+                    rename(tmp.c_str(), cache_path.c_str());
+                }
+            }
+        }
+    }
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         if (codegen_verbose()) {
