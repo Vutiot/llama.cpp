@@ -72,8 +72,8 @@ pool) # what to do with the command pool after a prompt: 1 skip, 3 skip + releas
     POOL=$p; s_ b_pool${p}_${n}_$r $(W best Q4_K_M) ./cm/llama-batched-bench -m $Q3-Q4_K_M.gguf -ngl 99 -c $((n+256)) -b 512 -ub 512 -npp $n -ntg 32 -npl 1
   done; done; done;;
 fa1) # attention tile for answers: default against the only candidate left
-  for r in 1 2 3; do for a in 2,32,1,8,4,0,0 2,64,1,8,4,0,0; do for n in 128 1024 2048; do
-    FA1=$a; s_ b_fa1_$(echo $a | tr , _)_${n}_$r $(W best Q4_K_M) ./cm/llama-batched-bench -m $Q3-Q4_K_M.gguf -ngl 99 -c $((n+256)) -b 512 -ub 512 -npp $n -ntg 128 -npl 1
+  for r in 1 2 3; do for tile in 2,32,1,8,4,0,0 2,64,1,8,4,0,0; do for n in 128 1024 2048; do
+    FA1=$tile; s_ b_fa1_$(echo $tile | tr , _)_${n}_$r $(W best Q4_K_M) ./cm/llama-batched-bench -m $Q3-Q4_K_M.gguf -ngl 99 -c $((n+256)) -b 512 -ub 512 -npp $n -ntg 128 -npl 1
   done; done; done;;
 log) for f in Q4_K_M Q8_0; do for v in off best; do for a in "-p 16 -n 0" "-p 512 -n 0" "-p 0 -n 32"; do
     s_ b_log_${f}_${v}_$(echo $a | tr -d ' -') GGML_VK_PERF_LOGGER=1 $(W $v $f) ./cm/llama-bench -m $Q3-$f.gguf -ngl 99 -r 1 --no-warmup $a
