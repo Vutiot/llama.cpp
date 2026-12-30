@@ -1388,6 +1388,9 @@ struct vk_context_struct {
 
     std::vector<std::string> debug_labels;
 
+    // GGML_VK_BARRIER=1: a copy or fill may still need a barrier with the transfer stage
+    bool transfer_pending = true;
+
     vk_command_pool * p {};
 };
 

@@ -1282,6 +1282,16 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
         ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
     }
 
+    // GGML_VK_BARRIER=1: compute-only barriers between shaders. Copies call this function without ctx, just before the copy.
+    static const bool compute_only = getenv("GGML_VK_BARRIER") != nullptr && atoi(getenv("GGML_VK_BARRIER")) == 1;
+    if (compute_only && ctx && !transfer_queue && !subctx->transfer_pending) {
+        const vk::AccessFlags rw = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+        subctx->s->buffer->buf.pipelineBarrier(
+            vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eComputeShader, {}, { { rw, rw } }, {}, {});
+        return;
+    }
+    subctx->transfer_pending = ctx == nullptr;
+
     subctx->s->buffer->buf.pipelineBarrier(
         subctx->p->q->stage_flags,
         subctx->p->q->stage_flags,
@@ -1473,7 +1483,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
                 v.push_back((uint32_t) std::stoul(t));
             }
             GGML_ASSERT(v.size() == 7 && v[0] % v[2] == 0);
-            fprintf(stderr, "%s = %s\n", name, e);
+            if (getenv("GGML_VK_TEST_LOG")) fprintf(stderr, "%s = %s\n", name, e);
         }
         return v;
     };
@@ -1955,7 +1965,7 @@ static uint32_t ggml_vk_test_env(const char * name, uint32_t def) {
     if (!v) {
         return def;
     }
-    fprintf(stderr, "%s = %s\n", name, v);
+    if (getenv("GGML_VK_TEST_LOG")) fprintf(stderr, "%s = %s\n", name, v);
     return (uint32_t) atoi(v);
 }
 static uint32_t ggml_vk_test_bk_step() {
@@ -1990,7 +2000,7 @@ static uint32_t ggml_vk_test_cm1_switch(ggml_type type) {
                 GGML_ABORT("GGML_VK_CM1_SWITCH: bad value %s", e);
             }
         }
-        fprintf(stderr, "GGML_VK_CM1_SWITCH = %u,%u,%u\n", v[0], v[1], v[2]);
+        if (getenv("GGML_VK_TEST_LOG")) fprintf(stderr, "GGML_VK_CM1_SWITCH = %u,%u,%u\n", v[0], v[1], v[2]);
         return v;
     }();
     return type == GGML_TYPE_Q6_K ? sw[0] : type == GGML_TYPE_Q8_0 ? sw[1] : sw[2];
@@ -2503,13 +2513,16 @@ static vk_moe_vec_config ggml_vk_moe_vec_config(uint32_t sum_slots) {
     if (sum_slots > 0) {
         return { 2, sum_slots };
     }
-    return { 1, 8 };
+    // GGML_VK_GATE_UP=1|2|4: use the fused gate+up for every dense FFN, with that K split and one task per workgroup
+    static const uint32_t nsg = getenv("GGML_VK_GATE_UP") ? 2 * atoi(getenv("GGML_VK_GATE_UP")) : 8;
+    return { 1, nsg };
 }
 
 // gate+up for a dense FFN (the shared expert) has too few rows to fill the GPU with one subgroup per row, so 4 subgroups split K, like the regular mat-vec's workgroup.
 // The routed experts have enough rows.
 static uint32_t ggml_vk_moe_gate_up_ksplit(bool dense) {
-    return dense ? 4 : 1;
+    static const uint32_t ksplit = getenv("GGML_VK_GATE_UP") ? atoi(getenv("GGML_VK_GATE_UP")) : 4;
+    return dense ? ksplit : 1;
 }
 
 // Every type with a dequantize4 has a MoE kernel, which leaves out the ternary types.
@@ -2831,7 +2844,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 *wt = { x[0], x[1], x[2], (*wt)[3], x[3], x[4], x[5], x[6], x[7], (*wt)[9], x[8] };
             }
             denoms = mmq_denoms = { x[1], x[2], 1 };
-            fprintf(stderr, "%s = %s\n", name, v);
+            if (getenv("GGML_VK_TEST_LOG")) fprintf(stderr, "%s = %s\n", name, v);
         };
         env_tile("GGML_VK_WT_L", { &l_warptile, &l_warptile_mmq, &l_warptile_mmq_int, &l_warptile_mmq_int_k }, l_wg_denoms, l_mmq_wg_denoms);
         env_tile("GGML_VK_WT_M", { &m_warptile, &m_warptile_mmq, &m_warptile_mmq_int, &m_warptile_mmq_int_k }, m_wg_denoms, m_mmq_wg_denoms);
@@ -3467,7 +3480,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (sscanf(v, "%u,%u", &direct_tile[0], &direct_tile[1]) != 2 || !direct_tile[0] || direct_tile[0] % 4 || !direct_tile[1] || direct_tile[1] % 16) {
             GGML_ABORT("GGML_VK_CM1_DIRECT: bad tile %s", v);
         }
-        fprintf(stderr, "GGML_VK_CM1_DIRECT = %s\n", v);
+        if (getenv("GGML_VK_TEST_LOG")) fprintf(stderr, "GGML_VK_CM1_DIRECT = %s\n", v);
     }
     static const bool direct_emu = ggml_vk_test_env("GGML_VK_CM1_EMU", 0) != 0;
     static const uint32_t direct_n_first = ggml_vk_test_env("GGML_VK_CM1_NFIRST", 0) != 0 ? 1u : 0u;
@@ -4216,7 +4229,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     if (sscanf(v, "%u,%u", &c[0], &c[1]) != 2 || c[0] > c[1]) {
                         GGML_ABORT("GGML_VK_TILE_N: bad value %s", v);
                     }
-                    fprintf(stderr, "GGML_VK_TILE_N = %s\n", v);
+                    if (getenv("GGML_VK_TEST_LOG")) fprintf(stderr, "GGML_VK_TILE_N = %s\n", v);
                 }
                 return c;
             }();
@@ -10646,6 +10659,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             if (y_needs_k_padding) {
                 GGML_ASSERT(y_sz % 4 == 0);
                 // Zero B padding because clamping only A can produce 0 * Inf or NaN.
+                ggml_vk_sync_buffers(nullptr, subctx);
                 subctx->s->buffer->buf.fillBuffer(d_Y->buffer, 0, y_sz, 0);
                 ggml_vk_sync_buffers(ctx, subctx);
                 const ggml_tensor y_staged_dst = make_y_staged_dst();
@@ -11026,7 +11040,7 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
         }
         // Fused gate+up was slower for dense FFNs with n_ff > n_embd.
         // Both projections use the same shader and must match in weight type, shape and scale layout.
-        return (mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[1] <= VK_MOE_GATE_UP_MAX_TOKENS : mm->src[0]->ne[1] <= mm->src[0]->ne[0]) &&
+        return (mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[1] <= VK_MOE_GATE_UP_MAX_TOKENS : (mm->src[0]->ne[1] <= mm->src[0]->ne[0] || getenv("GGML_VK_GATE_UP") != nullptr)) &&
                ggml_vk_moe_vec_supported(ctx, up) &&
                up->src[0]->type == mm->src[0]->type &&
                ggml_are_same_shape(up->src[0], mm->src[0]) &&
@@ -16581,6 +16595,7 @@ void ggml_vk_conv_3d(ggml_backend_vk_context * ctx, vk_context & subctx, const g
     if (ggml_is_empty(src0)) {
         const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
         const size_t size = ggml_nbytes(dst);
+        ggml_vk_sync_buffers(nullptr, subctx);
         subctx->s->buffer->buf.fillBuffer(dst_buf.buffer->buffer, dst_buf.offset + dst_buf.size - size, size, 0);
         return;
     }
@@ -19370,6 +19385,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ggml_vk_preallocate_buffers(ctx, nullptr);
         compute_ctx = ggml_vk_get_compute_ctx(ctx);
         // zero the partial sums with a GPU command, so that a capture includes it
+        compute_ctx->transfer_pending = true;
         compute_ctx->s->buffer->buf.fillBuffer(ctx->prealloc_add_rms_partials->buffer, 0, ctx->prealloc_size_add_rms_partials, 0);
     }
     // Order each graph, including a replay, after the previous graph's buffer accesses.
