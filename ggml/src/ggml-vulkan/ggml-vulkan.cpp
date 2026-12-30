@@ -4821,7 +4821,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_norm_f32, "norm_f32", norm_f32_len, norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
 
-    const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD) && device->subgroup_arithmetic && device->subgroup_require_full_support;
+    const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD ||
+                                getenv("GGML_VK_RMS_SG") != nullptr) && device->subgroup_arithmetic && device->subgroup_require_full_support;
     const uint32_t rms_set_rows_block_size = 128;
     // the unrolled fixed-count loop variants miscompile on Qualcomm's driver
     const uint32_t rms_unroll = device->driver_id != vk::DriverId::eQualcommProprietary;
@@ -11971,7 +11972,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t shader_core_count_multiplier = ctx->device->vendor_id == VK_VENDOR_ID_INTEL ? intel_core_multiplier : 1;
 
     // Use a placeholder core count if one isn't available. split_k is a big help for perf.
-    const uint32_t shader_core_count = ctx->device->shader_core_count ? ctx->device->shader_core_count * shader_core_count_multiplier : 16;
+    const uint32_t shader_core_count = ctx->device->shader_core_count ? ctx->device->shader_core_count * shader_core_count_multiplier : (getenv("GGML_VK_FA_CORES") ? atoi(getenv("GGML_VK_FA_CORES")) : 16);
 
     // Fold several query tokens into one GQA row tile, so each K/V block is loaded once per gqa_tok tokens
     uint32_t gqa_tok = 1;
@@ -19282,7 +19283,17 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     bool vk_graph_replay = false;
     bool vk_graph_capture = false;
     if (cgraph->n_nodes > 0 && ggml_vk_graph_reuse_enabled(ctx)) {
-        cached = ggml_vk_graph_get(ctx, cgraph->nodes[0]);
+        const void * key = cgraph->nodes[0];
+        // GGML_VK_GRAPH_KEY=1: llama.cpp builds every graph at the same address, so keep one capture per batch shape
+        static const bool shape_key = getenv("GGML_VK_GRAPH_KEY") != nullptr;
+        if (shape_key) {
+            uint64_t h = (uint64_t) (uintptr_t) key ^ (uint64_t) cgraph->n_nodes * 0x9E3779B97F4A7C15ull;
+            for (int d = 0; d < GGML_MAX_DIMS; d++) {
+                h = (h ^ (uint64_t) cgraph->nodes[0]->ne[d]) * 0x100000001B3ull;
+            }
+            key = (const void *) (uintptr_t) h;
+        }
+        cached = ggml_vk_graph_get(ctx, key);
         if (ggml_vk_graph_update_required(ctx, cgraph, cached)) {
             // a different graph: drop the old capture and allow capturing again
             ggml_vk_graph_retire(ctx, cached);
