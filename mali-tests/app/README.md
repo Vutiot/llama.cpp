@@ -10,4 +10,4 @@ It shows the time to the first token, tokens/s (sampling and display included), 
 - Models are read from the external files folder of the app, else from `/data/local/tmp/qwen3_20261228`.
 - Results: `/sdcard/Android/data/local.banc/files/essais.csv`, and logcat tag `banc`.
 - From adb: `am start -n local.banc/.MainActivity --es do compare --es prompt p1000 --ei version 1 --ei model 0`
-  (`do`: send, run, compare, heat, new; `prompt`: p100, p500, p1000, p2000; `version`: 0 master, 1 pr1, 2 all, 3 off (master, cooperative matrices off), 4 reads (off, submit-budget and cached-reads); `model`: 0 Q4_K_M, 1 Q8_0, 2 Q4_0).
+  (`do`: send, run, compare, heat, new; `prompt`: p100, p500, p1000, p2000; `version`: 0 master, 1 pr1, 2 all, 3 off (master, cooperative matrices off), 4 reads (cached-reads alone, default settings); `model`: 0 Q4_K_M, 1 Q8_0, 2 Q4_0).
