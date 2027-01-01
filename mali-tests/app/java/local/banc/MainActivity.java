@@ -43,9 +43,9 @@ import java.util.concurrent.Executors;
 
 /** Chat with Qwen3 0.6B on the phone GPU, with one of several llama.cpp versions, and live speed and heat. */
 public class MainActivity extends Activity {
-    static final String[] VERSIONS = { "Officielle", "1re PR", "Tout", "Sans coopmat", "Lecture rapide" };
+    static final String[] VERSIONS = { "Officielle", "Lecture rapide", "Tout", "Sans coopmat", "Lecture rapide + carnets" };
     static final int ON_SCREEN = 3; // the other versions are only started from adb
-    static final String[] VERSION_IDS = { "master", "pr1", "all", "off", "reads" };
+    static final String[] VERSION_IDS = { "master", "reads", "all", "off", "reads_budget" };
     static final String[] MODELS = { "Q4_K_M", "Q8_0", "Q4_0" };
     static final String[] SIZES = { "p100", "p500", "p1000", "p2000" };
     static final String[] SIZE_NAMES = { "Court message\n130 tokens", "Courrier\n480 tokens", "Long courrier\n970 tokens", "Compte rendu\n2080 tokens" };
@@ -440,7 +440,7 @@ public class MainActivity extends Activity {
         }
         final boolean firstTime = !seen[v];
         ui.post(() -> state.setText(firstTime ? "Premier chargement de cette version : environ 35 secondes…" : "Chargement du modèle…"));
-        engine = v == 0 ? new EngineMaster() : v == 1 ? new EnginePr1() : v == 2 ? new EngineAll() : v == 3 ? new EngineOff() : new EngineReads();
+        engine = v == 0 ? new EngineMaster() : v == 1 ? new EngineReads() : v == 2 ? new EngineAll() : v == 3 ? new EngineOff() : new EnginePr1();
         handle = engine.load(modelFile(m).getPath().getBytes(StandardCharsets.UTF_8), N_CTX, N_THREADS, v == 2 || v == 3);
         loadedVersion = v;
         loadedModel = m;
