@@ -1,0 +1,23 @@
+# One static JNI library for one llama.cpp source tree:
+#   cmake -S jni -B build-pr1 -DLLAMA_SRC=/path/to/llama.cpp -DENGINE=pr1 -DENGINE_JAVA=EnginePr1 <NDK and Vulkan options>
+cmake_minimum_required(VERSION 3.22)
+project(banc C CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+foreach(o LLAMA_BUILD_COMMON LLAMA_BUILD_TESTS LLAMA_BUILD_TOOLS LLAMA_BUILD_EXAMPLES LLAMA_BUILD_SERVER LLAMA_BUILD_APP LLAMA_OPENSSL GGML_BACKEND_DL GGML_OPENMP GGML_LLAMAFILE)
+  set(${o} OFF CACHE BOOL "" FORCE)
+endforeach()
+add_subdirectory(${LLAMA_SRC} llama EXCLUDE_FROM_ALL)
+add_library(banc SHARED engine.cpp)
+set_target_properties(banc PROPERTIES OUTPUT_NAME llama_${ENGINE})
+target_compile_definitions(banc PRIVATE ENGINE_CLASS="local/banc/${ENGINE_JAVA}")
+# the three libraries live in one process: keep their symbols apart
+target_link_options(banc PRIVATE -Wl,-Bsymbolic -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384)
+if(ANDROID)
+  target_link_libraries(banc PRIVATE llama log)
+else()
+  find_package(JNI REQUIRED)
+  target_include_directories(banc PRIVATE ${JNI_INCLUDE_DIRS})
+  target_link_libraries(banc PRIVATE llama)
+endif()
