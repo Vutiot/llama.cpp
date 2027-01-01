@@ -49,7 +49,7 @@ public class MainActivity extends Activity {
     static final String[] SIZES = { "p100", "p500", "p1000", "p2000" };
     static final String[] SIZE_NAMES = { "Court message\n130 tokens", "Courrier\n480 tokens", "Long courrier\n970 tokens", "Compte rendu\n2080 tokens" };
     static final int N_CTX = 4096, N_THREADS = 4, MAX_ANSWER = 256, HEAT_RUNS = 5;
-    static final long MIN_FREE = 3_500_000_000L;
+    static final long START_FREE = 4_600_000_000L, MIN_FREE = 3_500_000_000L;
     static final float MAX_TEMP = 42f;
 
     static class Result {
@@ -291,6 +291,12 @@ public class MainActivity extends Activity {
         return i == null ? 0 : i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f;
     }
 
+    long freeMemory() {
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        getSystemService(ActivityManager.class).getMemoryInfo(mi);
+        return mi.availMem;
+    }
+
     boolean charging() {
         Intent i = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         return i != null && i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
@@ -306,6 +312,7 @@ public class MainActivity extends Activity {
                 float h = power.getThermalHeadroom(0);
                 if (!Float.isNaN(h)) headroom = h;
                 heat.setText(Float.isNaN(headroom) ? "–" : Math.round(headroom * 100) + " %");
+                if (busy && !stop && freeMemory() < MIN_FREE) { stop = true; note("Arrêt : il reste moins de 3,5 Go de mémoire. Ferme d'autres applis."); }
                 if (busy && t >= MAX_TEMP && !stop) { stop = true; note("Arrêt : la batterie a atteint " + Math.round(t) + " °C."); }
             }
             if (waitSince > 0) first.setText(seconds(SystemClock.elapsedRealtime() - waitSince));
@@ -412,10 +419,9 @@ public class MainActivity extends Activity {
     void load(int v, int m) {
         if (handle != 0 && v == loadedVersion && m == loadedModel) return;
         if (handle != 0) { engine.free(handle); handle = 0; }
-        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-        getSystemService(ActivityManager.class).getMemoryInfo(mi);
-        if (mi.availMem < MIN_FREE) {
-            throw new IllegalStateException(String.format(Locale.FRANCE, "il reste %.1f Go de mémoire, il en faut 3,5. Ferme d'autres applis.", mi.availMem / 1e9));
+        long free = freeMemory();
+        if (free < START_FREE) {
+            throw new IllegalStateException(String.format(Locale.FRANCE, "il reste %.1f Go de mémoire, il en faut 4,6. Ferme d'autres applis ou redémarre le téléphone.", free / 1e9));
         }
         ui.post(() -> state.setText("Chargement du modèle…"));
         engine = v == 0 ? new EngineMaster() : v == 1 ? new EnginePr1() : new EngineAll();
