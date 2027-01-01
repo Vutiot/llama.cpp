@@ -1,0 +1,221 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 21d8f5d..775de87 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -405,6 +405,38 @@ void ggml_vk_ensure_sync_staging_buffer(ggml_backend_vk_context * ctx, size_t si
+     }
+ }
+ 
++static void ggml_vk_ensure_read_staging(vk_device& device, vk_buffer& staging, size_t size) {
++    if (staging == nullptr || staging->size < size) {
++        ggml_vk_destroy_buffer(staging);
++        staging = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached});
++    }
++}
++
++vk_buffer& ggml_vk_read_staging_buffer(vk_device& device, size_t size) {
++    if (!device->cached_noncoherent_reads) {
++        ggml_vk_ensure_sync_staging_buffer(device, size);
++        return device->sync_staging;
++    }
++    ggml_vk_ensure_read_staging(device, device->read_staging, size);
++    return device->read_staging;
++}
++
++vk_buffer& ggml_vk_read_staging_buffer(ggml_backend_vk_context * ctx, size_t size) {
++    if (!ctx->device->cached_noncoherent_reads) {
++        ggml_vk_ensure_sync_staging_buffer(ctx, size);
++        return ctx->sync_staging;
++    }
++    ggml_vk_ensure_read_staging(ctx->device, ctx->read_staging, size);
++    return ctx->read_staging;
++}
++
++// Call after the copy to the staging buffer completed and before the CPU reads it
++void ggml_vk_invalidate_read_staging(vk_buffer& buf) {
++    if (buf != nullptr) {
++        buf->device->device.invalidateMappedMemoryRanges({ vk::MappedMemoryRange(buf->device_memory, 0, VK_WHOLE_SIZE) });
++    }
++}
++
+ static vk_context ggml_vk_begin_sync_ctx(vk_device & device, vk_command_pool & pool) {
+     vk_context subctx = ggml_vk_create_temporary_context(pool);
+     ggml_vk_ctx_begin(device, subctx);
+@@ -427,6 +459,9 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
+     device->device.resetFences({ device->fence });
+     ggml_vk_queue_command_pools_cleanup(device);
+ 
++    if (!subctx->out_memcpys.empty()) {
++        ggml_vk_invalidate_read_staging(device->read_staging);
++    }
+     for (auto & cpy : subctx->out_memcpys) {
+         memcpy(cpy.dst, cpy.src, cpy.n);
+     }
+@@ -674,9 +709,7 @@ bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size_t offs
+ 
+     // Fall back to staging buffer
+     const size_t staging_size = width * height;
+-    ggml_vk_ensure_sync_staging_buffer(src->device, staging_size);
+-
+-    vk_buffer& staging_buffer = src->device->sync_staging;
++    vk_buffer& staging_buffer = ggml_vk_read_staging_buffer(src->device, staging_size);
+ 
+     std::vector<vk::BufferCopy> staging_slices(1);
+     if (width == spitch) {
+@@ -1006,13 +1039,13 @@ void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n) {
+ 
+     const size_t staging_size = ggml_vk_staging_size_n(device, pending);
+     if (staging_size > 0) {
+-        ggml_vk_ensure_sync_staging_buffer(device, staging_size);
++        ggml_vk_read_staging_buffer(device, staging_size);
+     }
+ 
+     for (size_t i = 0; i < pending.size();) {
+         vk_context subctx = ggml_vk_begin_sync_ctx(device, device->transfer_queue->cmd_pool);
+         size_t staging_offset = 0;
+-        const size_t recorded = ggml_vk_buffer_read_n_async(subctx, pending.data() + i, pending.size() - i, &device->sync_staging, &staging_offset);
++        const size_t recorded = ggml_vk_buffer_read_n_async(subctx, pending.data() + i, pending.size() - i, device->cached_noncoherent_reads ? &device->read_staging : &device->sync_staging, &staging_offset);
+         GGML_ASSERT(recorded > 0);
+         ggml_vk_submit_sync(device, subctx);
+         i += recorded;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 7543542..ee52268 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -58,6 +58,9 @@ void ggml_vk_host_free(void * ptr);
+ void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf, size_t& buf_offset);
+ void ggml_vk_ensure_sync_staging_buffer(vk_device& device, size_t size);
+ void ggml_vk_ensure_sync_staging_buffer(ggml_backend_vk_context * ctx, size_t size);
++vk_buffer& ggml_vk_read_staging_buffer(vk_device& device, size_t size);
++vk_buffer& ggml_vk_read_staging_buffer(ggml_backend_vk_context * ctx, size_t size);
++void ggml_vk_invalidate_read_staging(vk_buffer& buf);
+ bool ggml_vk_buffer_write_2d_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height, bool sync_staging = false);
+ bool ggml_vk_buffer_write_async(vk_context subctx, vk_buffer& dst, size_t offset, const void * src, size_t size, bool sync_staging = false);
+ void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 590d66a..ae9c92a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1232,6 +1232,9 @@ struct vk_device_struct {
+ 
+     vk::Fence fence;
+     vk_buffer sync_staging;
++    // Cached but not coherent: needs an invalidate before the CPU reads it. Only used where no memory type is both.
++    vk_buffer read_staging;
++    bool cached_noncoherent_reads {};
+ 
+     vk_buffer iq_grid_buf;
+ 
+@@ -1558,7 +1561,7 @@ struct ggml_backend_vk_context {
+     size_t semaphore_idx, event_idx;
+     ggml_vk_garbage_collector gc;
+     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
+-    vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
++    vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging, read_staging;
+     vk::Fence fence, almost_ready_fence;
+     bool submit_pending {};
+     bool almost_ready_fence_pending {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 75ac11e..1e7c313 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -6061,6 +6061,21 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         device->min_imported_host_pointer_alignment = external_memory_host_props.minImportedHostPointerAlignment;
+ 
++        {
++            const vk::MemoryPropertyFlags cached = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached;
++            const vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
++            bool has_cached = false;
++            bool has_cached_coherent = false;
++            for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
++                const vk::MemoryPropertyFlags flags = mem_props.memoryTypes[i].propertyFlags;
++                if ((flags & cached) == cached) {
++                    has_cached = true;
++                    has_cached_coherent |= bool(flags & vk::MemoryPropertyFlagBits::eHostCoherent);
++                }
++            }
++            device->cached_noncoherent_reads = device->uma && has_cached && !has_cached_coherent;
++        }
++
+         device->max_workgroup_size_log2 = uint32_t(log2f(float(device->properties.limits.maxComputeWorkGroupInvocations)));
+ 
+         std::vector<vk::QueueFamilyProperties> queue_family_props = device->physical_device.getQueueFamilyProperties();
+@@ -17376,6 +17391,9 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+ 
+     if (tensor_idx == subctx->exit_tensor_idx) {
+         // Do staging buffer copies
++        if (!subctx->out_memcpys.empty()) {
++            ggml_vk_invalidate_read_staging(ctx->read_staging);
++        }
+         for (auto& cpy : subctx->out_memcpys) {
+             memcpy(cpy.dst, cpy.src, cpy.n);
+         }
+@@ -17455,6 +17473,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
+     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
+     ggml_vk_destroy_buffer(ctx->sync_staging);
++    ggml_vk_destroy_buffer(ctx->read_staging);
+ 
+     ctx->prealloc_y_last_pipeline_used = nullptr;
+     ctx->prealloc_y_last_tensor_used = nullptr;
+@@ -17752,8 +17771,14 @@ static void ggml_backend_vk_host_buffer_free_buffer(ggml_backend_buffer_t buffer
+ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+     VK_LOG_MEMORY("ggml_backend_vk_host_buffer_type_alloc_buffer(" << size << ")");
+ 
++    vk_device & device = ggml_backend_vk_host_buffer_type_device(buft);
++    if (device->cached_noncoherent_reads) {
++        // The CPU reads outputs such as the logits from this buffer, and pinned memory would be uncached.
++        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
++    }
++
+     size += 32;  // Behave like the CPU buffer type
+-    void * ptr = ggml_vk_host_malloc(ggml_backend_vk_host_buffer_type_device(buft), size);
++    void * ptr = ggml_vk_host_malloc(device, size);
+     if (ptr == nullptr) {
+         GGML_LOG_WARN("ggml_vulkan: Failed to allocate pinned memory\n");
+         // fallback to cpu buffer
+@@ -17921,7 +17946,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
+ 
+     if (!ret) {
+         const size_t staging_size = size * n_copies;
+-        ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
++        vk_buffer& staging = ggml_vk_read_staging_buffer(ctx, staging_size);
+         ggml_vk_sync_buffers(nullptr, compute_ctx);
+ 
+         std::vector<vk::BufferCopy> slices(1);
+@@ -17938,13 +17963,13 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
+             }
+         }
+ 
+-        compute_ctx->s->buffer->buf.copyBuffer(buf->buffer, ctx->sync_staging->buffer, slices);
++        compute_ctx->s->buffer->buf.copyBuffer(buf->buffer, staging->buffer, slices);
+ 
+         if (size == stride_data) {
+-            deferred_memcpy(data, ctx->sync_staging->ptr, staging_size, &compute_ctx->out_memcpys);
++            deferred_memcpy(data, staging->ptr, staging_size, &compute_ctx->out_memcpys);
+         } else {
+             for (size_t i = 0; i < n_copies; i++) {
+-                deferred_memcpy((uint8_t *)data + i * stride_data, (const uint8_t *)ctx->sync_staging->ptr + i * size, size, &compute_ctx->out_memcpys);
++                deferred_memcpy((uint8_t *)data + i * stride_data, (const uint8_t *)staging->ptr + i * size, size, &compute_ctx->out_memcpys);
+             }
+         }
+         ggml_vk_synchronize(ctx);
+@@ -18097,6 +18122,9 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+     }
+ 
+     if (do_transfer) {
++        if (!compute_ctx->out_memcpys.empty()) {
++            ggml_vk_invalidate_read_staging(ctx->read_staging);
++        }
+         for (auto& cpy : compute_ctx->out_memcpys) {
+             memcpy(cpy.dst, cpy.src, cpy.n);
+         }
+@@ -21536,6 +21564,7 @@ vk_device_struct::~vk_device_struct() {
+     device.destroyFence(fence);
+ 
+     ggml_vk_destroy_buffer(sync_staging);
++    ggml_vk_destroy_buffer(read_staging);
+     ggml_vk_destroy_buffer(iq_grid_buf);
+ 
+     if (compute_queue) compute_queue->cmd_pool.destroy(device);
