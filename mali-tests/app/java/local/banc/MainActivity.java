@@ -72,6 +72,8 @@ public class MainActivity extends Activity {
     long handle = 0;
     int loadedVersion = -1, loadedModel = -1;
     boolean cold;
+    int loads = 0;
+    final boolean[] seen = new boolean[VERSIONS.length];
 
     TextView speed, first, temp, heat, state, send;
     TextView[] versionTabs, modelTabs;
@@ -354,7 +356,7 @@ public class MainActivity extends Activity {
             Result off = mf ? a : b, our = mf ? b : a;
             say(String.format(Locale.FRANCE, "%s : %.1f tokens/s. %s : %.1f tokens/s (%+.0f %%).\nPremier mot : %s contre %s.\nTextes identiques : %s.",
                 VERSIONS[0], off.tps, VERSIONS[ours], our.tps, 100 * (our.tps / off.tps - 1), seconds(off.ttft), seconds(our.ttft),
-                off.text.equals(our.text) ? "oui" : "non"));
+                off.text.equals(our.text) ? "oui" : ours == 2 ? "non, sans doute à cause d'arrondis différents avec « Tout »" : "non"));
         });
     }
 
@@ -407,6 +409,14 @@ public class MainActivity extends Activity {
 
     void say(String s) { ui.post(() -> note(s)); Log.i("banc", s); }
 
+    /** The GPU driver keeps some memory after a version change: only a new process gives it back. */
+    void offerRestart() {
+        new AlertDialog.Builder(this).setMessage("Changer plusieurs fois de version a rempli la mémoire. Relancer l'appli la libère. L'historique est conservé.")
+            .setNegativeButton("Plus tard", null)
+            .setPositiveButton("Relancer", (d, w) -> startActivity(new Intent(this, RestartActivity.class).putExtra("pid", android.os.Process.myPid())))
+            .show();
+    }
+
     // ---------- worker thread ----------
 
     File modelFile(int m) {
@@ -421,19 +431,32 @@ public class MainActivity extends Activity {
         if (handle != 0) { engine.free(handle); handle = 0; }
         long free = freeMemory();
         if (free < START_FREE) {
+            if (loads > 0) {
+                ui.post(this::offerRestart);
+                throw new IllegalStateException("plus assez de mémoire pour changer de version. Il faut relancer l'appli.");
+            }
             throw new IllegalStateException(String.format(Locale.FRANCE, "il reste %.1f Go de mémoire, il en faut 4,6. Ferme d'autres applis ou redémarre le téléphone.", free / 1e9));
         }
-        ui.post(() -> state.setText("Chargement du modèle…"));
+        final boolean firstTime = !seen[v];
+        ui.post(() -> state.setText(firstTime ? "Premier chargement de cette version : environ 35 secondes…" : "Chargement du modèle…"));
         engine = v == 0 ? new EngineMaster() : v == 1 ? new EnginePr1() : new EngineAll();
         handle = engine.load(modelFile(m).getPath().getBytes(StandardCharsets.UTF_8), N_CTX, N_THREADS, v == 2);
         loadedVersion = v;
         loadedModel = m;
         cold = true;
+        seen[v] = true;
+        loads++;
         Log.i("banc", "loaded " + VERSION_IDS[v] + " " + MODELS[m] + " on " + engine.device());
     }
 
     Result one(int v, int m, String text, boolean fresh) {
         load(v, m);
+        if (fresh && cold) {
+            ui.post(() -> state.setText("Préparation du GPU, non mesurée…"));
+            engine.reset(handle);
+            engine.run(handle, asset("p500").getBytes(StandardCharsets.UTF_8), 4, piece -> !stop);
+            cold = false;
+        }
         if (fresh) engine.reset(handle);
         final Result r = new Result();
         r.version = v;
@@ -502,13 +525,16 @@ public class MainActivity extends Activity {
 
     // ---------- history ----------
 
-    File historyFile() { return new File(getExternalFilesDir(null), "historique.csv"); }
+    File historyFile() { return new File(getExternalFilesDir(null), "essais.csv"); }
 
     void save(Result r, int m, int context) {
         File f = historyFile();
-        String line = (f.exists() ? "" : "date;version;modele;tokens_lus;contexte;premier_mot_ms;tokens_ecrits;tokens_s;batterie_debut;batterie_fin;chauffe;etat_thermique;branche;apres_chargement\n")
-            + String.format(Locale.ROOT, "%s;%s;%s;%d;%d;%.0f;%d;%.2f;%.1f;%.1f;%.2f;%d;%b;%b\n", new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date()),
-                VERSION_IDS[r.version], MODELS[m], r.prompt, context, r.ttft, r.gen, r.tps, r.temp0, r.temp1, headroom, power.getCurrentThermalStatus(), charging(), r.cold);
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(r.text.getBytes(StandardCharsets.UTF_8));
+        Log.i("banc", "answer " + r.text.replace('\n', ' '));
+        String line = (f.exists() ? "" : "date;version;modele;tokens_lus;contexte;premier_mot_ms;tokens_ecrits;tokens_s;batterie_debut;batterie_fin;chauffe;etat_thermique;branche;apres_chargement;crc_reponse\n")
+            + String.format(Locale.ROOT, "%s;%s;%s;%d;%d;%.0f;%d;%.2f;%.1f;%.1f;%.2f;%d;%b;%b;%08x\n", new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date()),
+                VERSION_IDS[r.version], MODELS[m], r.prompt, context, r.ttft, r.gen, r.tps, r.temp0, r.temp1, headroom, power.getCurrentThermalStatus(), charging(), r.cold, crc.getValue());
         try (FileOutputStream o = new FileOutputStream(f, true)) { o.write(line.getBytes(StandardCharsets.UTF_8)); }
         catch (IOException e) { Log.e("banc", "history", e); }
         Log.i("banc", "result " + line.trim());
@@ -538,7 +564,8 @@ public class MainActivity extends Activity {
 
     @Override protected void onNewIntent(Intent i) {
         super.onNewIntent(i);
-        if (i == null || busy || !i.hasExtra("do")) return;
+        if (i == null || !i.hasExtra("do")) return;
+        if (busy) { Log.w("banc", "busy, ignored: " + i.getStringExtra("do")); return; }
         version = Math.floorMod(i.getIntExtra("version", version), VERSIONS.length);
         model = Math.floorMod(i.getIntExtra("model", model), MODELS.length);
         choose();

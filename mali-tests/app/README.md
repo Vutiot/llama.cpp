@@ -8,6 +8,6 @@ It shows the time to the first token, tokens/s (sampling and display included), 
 - `build.sh`: compiles the Java part with aapt2, r8, apksig and the AOSP framework jar, all from Maven.
 - `pack.sh LIBS OUT.apk`: adds the native libraries to `dist/base.apk` and signs it.
 - Models are read from the external files folder of the app, else from `/data/local/tmp/qwen3_20261228`.
-- Results: `/sdcard/Android/data/local.banc/files/historique.csv`, and logcat tag `banc`.
+- Results: `/sdcard/Android/data/local.banc/files/essais.csv`, and logcat tag `banc`.
 - From adb: `am start -n local.banc/.MainActivity --es do compare --es prompt p1000 --ei version 1 --ei model 0`
   (`do`: send, compare, heat, new; `prompt`: p100, p500, p1000, p2000; `version`: 0 master, 1 pr1, 2 all; `model`: 0 Q4_K_M, 1 Q8_0, 2 Q4_0).
