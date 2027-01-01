@@ -1,0 +1,48 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 590d66a..eee468c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1567,8 +1567,6 @@ struct ggml_backend_vk_context {
+     bool do_add_rms_partials_offset_calculation;
+     bool do_add_rms_partials;
+ 
+-    uint64_t last_total_flops {UINT64_MAX};
+-
+     // Cache the last conversion into prealloc_y.
+     vk_pipeline_struct * prealloc_y_last_pipeline_used {};
+     const ggml_tensor * prealloc_y_last_tensor_used {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 75ac11e..79a957a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -19132,8 +19132,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         flops_cap = 4'000'000'000ULL;
+     }
+     // small graphs gain nothing from splitting, each submit costs CPU time
+-    uint64_t flops_per_submit = ctx->last_total_flops < 1'000'000'000ULL ? 0 :
+-        std::clamp(ctx->last_total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
++    for (int i = 0; i < cgraph->n_nodes; i++) {
++        total_flops += ggml_vk_get_node_flops(cgraph->nodes[i]);
++    }
++    uint64_t flops_per_submit = total_flops < 1'000'000'000ULL ? 0 :
++        std::clamp(total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
+ 
+     auto const submit_after = [&](int start, int end) {
+         if (ctx->device->serialize_submissions && !ctx->device->device_lost) {
+@@ -19173,7 +19176,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+ 
+         {
+             auto node_flops = ggml_vk_get_node_flops(cgraph->nodes[i]);
+-            total_flops += node_flops;
+ 
+             // Flush the current batch before recording a node that would push it over the flop threshold
+             if (flops_per_submit != 0 && submitted_nodes > 0 && batch_flops + node_flops >= flops_per_submit) {
+@@ -19504,8 +19506,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         ctx->fused_moe = VK_MOE_NONE;
+     }
+ 
+-    ctx->last_total_flops = total_flops;
+-
+     if (vk_perf_logger_enabled) {
+         // End the command buffer and submit/wait
+         GGML_ASSERT(!ctx->compute_ctx.expired());
