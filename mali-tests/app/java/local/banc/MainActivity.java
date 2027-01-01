@@ -43,8 +43,9 @@ import java.util.concurrent.Executors;
 
 /** Chat with Qwen3 0.6B on the phone GPU, with one of several llama.cpp versions, and live speed and heat. */
 public class MainActivity extends Activity {
-    static final String[] VERSIONS = { "Officielle", "1re PR", "Tout" };
-    static final String[] VERSION_IDS = { "master", "pr1", "all" };
+    static final String[] VERSIONS = { "Officielle", "1re PR", "Tout", "Sans coopmat", "Sans coopmat + lecture" };
+    static final int ON_SCREEN = 3; // the other versions are only started from adb
+    static final String[] VERSION_IDS = { "master", "pr1", "all", "off", "reads" };
     static final String[] MODELS = { "Q4_K_M", "Q8_0", "Q4_0" };
     static final String[] SIZES = { "p100", "p500", "p1000", "p2000" };
     static final String[] SIZE_NAMES = { "Court message\n130 tokens", "Courrier\n480 tokens", "Long courrier\n970 tokens", "Compte rendu\n2080 tokens" };
@@ -162,7 +163,7 @@ public class MainActivity extends Activity {
         root.setPadding(dp(12), dp(8), dp(12), dp(8));
         root.setBackgroundColor(color(R.color.bg));
 
-        versionTabs = tabs(root, "Version", VERSIONS, i -> { version = i; choose(); });
+        versionTabs = tabs(root, "Version", java.util.Arrays.copyOf(VERSIONS, ON_SCREEN), i -> { version = i; choose(); });
         modelTabs = tabs(root, "Modèle", MODELS, i -> { model = i; choose(); });
 
         LinearLayout stats = row();
@@ -240,7 +241,7 @@ public class MainActivity extends Activity {
     }
 
     void choose() {
-        for (int i = 0; i < VERSIONS.length; i++) mark(versionTabs[i], i == version);
+        for (int i = 0; i < ON_SCREEN; i++) mark(versionTabs[i], i == version);
         for (int i = 0; i < MODELS.length; i++) mark(modelTabs[i], i == model);
     }
 
@@ -314,8 +315,8 @@ public class MainActivity extends Activity {
                 float h = power.getThermalHeadroom(0);
                 if (!Float.isNaN(h)) headroom = h;
                 heat.setText(Float.isNaN(headroom) ? "–" : Math.round(headroom * 100) + " %");
-                if (busy && !stop && freeMemory() < MIN_FREE) { stop = true; note("Arrêt : il reste moins de 3,5 Go de mémoire. Ferme d'autres applis."); }
-                if (busy && t >= MAX_TEMP && !stop) { stop = true; note("Arrêt : la batterie a atteint " + Math.round(t) + " °C."); }
+                if (busy && !stop && freeMemory() < MIN_FREE) { stop = true; Log.i("banc", "stop: memory"); note("Arrêt : il reste moins de 3,5 Go de mémoire. Ferme d'autres applis."); }
+                if (busy && t >= MAX_TEMP && !stop) { stop = true; Log.i("banc", "stop: heat"); note("Arrêt : la batterie a atteint " + Math.round(t) + " °C."); }
             }
             if (waitSince > 0) first.setText(seconds(SystemClock.elapsedRealtime() - waitSince));
             ui.postDelayed(this, 100);
@@ -334,7 +335,7 @@ public class MainActivity extends Activity {
     }
 
     void onSend() {
-        if (busy) { stop = true; state.setText("Arrêt après ce token…"); return; }
+        if (busy) { stop = true; Log.i("banc", "stop: button"); state.setText("Arrêt après ce token…"); return; }
         String text = take();
         if (text == null) return;
         final int v = version, m = model;
@@ -439,8 +440,8 @@ public class MainActivity extends Activity {
         }
         final boolean firstTime = !seen[v];
         ui.post(() -> state.setText(firstTime ? "Premier chargement de cette version : environ 35 secondes…" : "Chargement du modèle…"));
-        engine = v == 0 ? new EngineMaster() : v == 1 ? new EnginePr1() : new EngineAll();
-        handle = engine.load(modelFile(m).getPath().getBytes(StandardCharsets.UTF_8), N_CTX, N_THREADS, v == 2);
+        engine = v == 0 ? new EngineMaster() : v == 1 ? new EnginePr1() : v == 2 ? new EngineAll() : v == 3 ? new EngineOff() : new EngineReads();
+        handle = engine.load(modelFile(m).getPath().getBytes(StandardCharsets.UTF_8), N_CTX, N_THREADS, v >= 2);
         loadedVersion = v;
         loadedModel = m;
         cold = true;
@@ -573,6 +574,12 @@ public class MainActivity extends Activity {
         switch (String.valueOf(i.getStringExtra("do"))) {
             case "send": onSend(); break;
             case "compare": compare(); break;
+            case "run": { // one measured answer in a new discussion, after the unmeasured warm-up
+                String text = take();
+                final int v = version, m = model;
+                if (text != null) job(() -> { one(v, m, text, true); Log.i("banc", "run done"); });
+                break;
+            }
             case "heat": heatRuns(); break;
             case "new": newChat(); break;
             default: break;
